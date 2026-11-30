@@ -56,6 +56,7 @@ fun SettingsScreen(
     val sttLanguage by viewModel.sttLanguage.collectAsState()
     val sttAccuracyMode by viewModel.sttAccuracyMode.collectAsState()
     val backupFolderUri by viewModel.backupFolderUri.collectAsState()
+    val hasCloudPassphrase by viewModel.hasCloudPassphrase.collectAsState()
 
     var showThemeDialog by remember { mutableStateOf(false) }
     var showLlmModelDialog by remember { mutableStateOf(false) }
@@ -63,6 +64,12 @@ fun SettingsScreen(
     var showEmbeddingModelDialog by remember { mutableStateOf(false) }
     var showSttLanguageDialog by remember { mutableStateOf(false) }
     var showSttAccuracyDialog by remember { mutableStateOf(false) }
+    var pendingLocalBackupFolderUri by remember { mutableStateOf<Uri?>(null) }
+    var pendingLocalRestoreUri by remember { mutableStateOf<Uri?>(null) }
+    var showLocalBackupPasswordDialog by remember { mutableStateOf(false) }
+    var showLocalRestorePasswordDialog by remember { mutableStateOf(false) }
+    var pendingCloudAction by remember { mutableStateOf<String?>(null) }
+    var showCloudPassphraseDialog by remember { mutableStateOf(false) }
 
     val snackbarHostState = remember { SnackbarHostState() }
 
@@ -71,14 +78,22 @@ fun SettingsScreen(
     ) { uri: Uri? ->
         if (uri != null) {
             viewModel.setBackupFolder(uri)
-            viewModel.backupToDevice(uri)
+            pendingLocalBackupFolderUri = uri
+            showLocalBackupPasswordDialog = true
         }
     }
 
     val backupFilePickerLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
-        if (uri != null) viewModel.restoreFromDevice(uri)
+        if (uri != null) {
+            if (viewModel.isEncryptedBackup(uri)) {
+                pendingLocalRestoreUri = uri
+                showLocalRestorePasswordDialog = true
+            } else {
+                viewModel.restoreFromDevice(uri)
+            }
+        }
     }
 
     LaunchedEffect(Unit) {
@@ -160,18 +175,36 @@ fun SettingsScreen(
                             icon = Icons.Default.CloudUpload,
                             iconTint = MaterialTheme.colorScheme.primary,
                             title = "Backup to Google Drive",
-                            description = "Upload an encrypted snapshot of your workspace to Drive",
+                            description = if (hasCloudPassphrase) {
+                                "Upload an AES-256 encrypted snapshot of your workspace to Drive"
+                            } else {
+                                "Set an encryption passphrase to upload encrypted snapshots to Drive"
+                            },
                             trailingText = if (isSyncing) "Syncing..." else "Backup",
-                            onClick = if (!isSyncing) {{ viewModel.syncToCloud() }} else null
+                            onClick = if (!isSyncing) {{
+                                if (hasCloudPassphrase) {
+                                    viewModel.syncToCloud()
+                                } else {
+                                    pendingCloudAction = "backup"
+                                    showCloudPassphraseDialog = true
+                                }
+                            }} else null
                         )
                         HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.surfaceVariant)
                         SettingsTile(
                             icon = Icons.Default.CloudDownload,
                             iconTint = MaterialTheme.colorScheme.primary,
                             title = "Restore from Google Drive",
-                            description = "Download and restore latest note backups from Google Drive",
+                            description = "Download and decrypt latest note backups from Google Drive",
                             trailingText = if (isSyncing) "Syncing..." else "Restore",
-                            onClick = if (!isSyncing) {{ viewModel.syncFromCloud() }} else null
+                            onClick = if (!isSyncing) {{
+                                if (hasCloudPassphrase) {
+                                    viewModel.syncFromCloud()
+                                } else {
+                                    pendingCloudAction = "restore"
+                                    showCloudPassphraseDialog = true
+                                }
+                            }} else null
                         )
                     } else {
                         SettingsTile(
@@ -190,11 +223,16 @@ fun SettingsScreen(
                         icon = Icons.Default.SdStorage,
                         iconTint = MaterialTheme.colorScheme.secondary,
                         title = "Local Device Backup",
-                        description = "Export an encrypted backup file to your phone's internal storage",
+                        description = "Export an AES-256 encrypted backup file to your phone's storage",
                         trailingText = "Export",
                         onClick = if (!isSyncing) {{
-                            if (backupFolderUri != null) viewModel.backupToDevice()
-                            else folderPickerLauncher.launch(null)
+                            val existing = backupFolderUri
+                            if (existing != null) {
+                                pendingLocalBackupFolderUri = Uri.parse(existing)
+                                showLocalBackupPasswordDialog = true
+                            } else {
+                                folderPickerLauncher.launch(null)
+                            }
                         }} else null
                     )
 
@@ -417,6 +455,73 @@ fun SettingsScreen(
                 showSttAccuracyDialog = false
             },
             onDismiss = { showSttAccuracyDialog = false }
+        )
+    }
+
+    if (showLocalBackupPasswordDialog) {
+        PassphrasePromptDialog(
+            title = "Encrypt Local Backup",
+            subtitle = "Enter a passphrase to encrypt this backup archive with AES-256-GCM.",
+            requireConfirmation = true,
+            confirmLabel = "Create Backup",
+            onConfirm = { passphrase ->
+                val targetUri = pendingLocalBackupFolderUri
+                showLocalBackupPasswordDialog = false
+                pendingLocalBackupFolderUri = null
+                viewModel.backupToDevice(targetUri, passphrase)
+            },
+            onDismiss = {
+                showLocalBackupPasswordDialog = false
+                pendingLocalBackupFolderUri = null
+            }
+        )
+    }
+
+    if (showLocalRestorePasswordDialog && pendingLocalRestoreUri != null) {
+        PassphrasePromptDialog(
+            title = "Decrypt Local Backup",
+            subtitle = "Enter the passphrase used when this encrypted backup was created.",
+            requireConfirmation = false,
+            confirmLabel = "Restore",
+            onConfirm = { passphrase ->
+                val targetUri = pendingLocalRestoreUri!!
+                showLocalRestorePasswordDialog = false
+                pendingLocalRestoreUri = null
+                viewModel.restoreFromDevice(targetUri, passphrase)
+            },
+            onDismiss = {
+                showLocalRestorePasswordDialog = false
+                pendingLocalRestoreUri = null
+            }
+        )
+    }
+
+    if (showCloudPassphraseDialog) {
+        val isRestore = pendingCloudAction == "restore"
+        PassphrasePromptDialog(
+            title = if (isRestore) "Decrypt Cloud Backup" else "Set Cloud Sync Passphrase",
+            subtitle = if (isRestore) {
+                "Enter your cloud encryption passphrase to decrypt and restore your Google Drive backup."
+            } else {
+                "Choose a passphrase to encrypt your notes on-device before uploading to Google Drive."
+            },
+            requireConfirmation = !isRestore,
+            confirmLabel = if (isRestore) "Restore" else "Save & Sync",
+            onConfirm = { passphrase ->
+                val action = pendingCloudAction
+                showCloudPassphraseDialog = false
+                pendingCloudAction = null
+                if (action == "restore") {
+                    viewModel.syncFromCloud(passphrase)
+                } else {
+                    viewModel.setCloudPassphrase(passphrase)
+                    viewModel.syncToCloud()
+                }
+            },
+            onDismiss = {
+                showCloudPassphraseDialog = false
+                pendingCloudAction = null
+            }
         )
     }
 }
@@ -939,3 +1044,74 @@ fun SttAccuracyDialog(
 }
 
 private val STT_LANGUAGES = com.omnidocs.app.stt.STT_LANGUAGES_WITH_NAMES
+
+@Composable
+private fun PassphrasePromptDialog(
+    title: String,
+    subtitle: String,
+    requireConfirmation: Boolean,
+    confirmLabel: String,
+    onConfirm: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var passphrase by remember { mutableStateOf("") }
+    var confirmPassphrase by remember { mutableStateOf("") }
+    var validationError by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(title, fontWeight = FontWeight.Bold) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(subtitle, style = MaterialTheme.typography.bodySmall)
+                OutlinedTextField(
+                    value = passphrase,
+                    onValueChange = {
+                        passphrase = it
+                        validationError = null
+                    },
+                    label = { Text("Encryption Passphrase") },
+                    singleLine = true,
+                    visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (requireConfirmation) {
+                    OutlinedTextField(
+                        value = confirmPassphrase,
+                        onValueChange = {
+                            confirmPassphrase = it
+                            validationError = null
+                        },
+                        label = { Text("Confirm Passphrase") },
+                        singleLine = true,
+                        visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                if (validationError != null) {
+                    Text(
+                        text = validationError!!,
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    when {
+                        passphrase.length < 8 -> validationError = "Passphrase must be at least 8 characters"
+                        requireConfirmation && passphrase != confirmPassphrase -> validationError = "Passphrases do not match"
+                        else -> onConfirm(passphrase)
+                    }
+                }
+            ) {
+                Text(confirmLabel)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
+    )
+}

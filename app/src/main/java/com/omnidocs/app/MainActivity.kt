@@ -57,10 +57,28 @@ class MainActivity : FragmentActivity() {
         androidx.activity.result.contract.ActivityResultContracts.RequestPermission()
     ) { _ -> }
 
+    private val deviceCredentialLauncher = registerForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == RESULT_OK) {
+            isUnlocked.value = true
+            authErrorMessage.value = null
+        } else {
+            authErrorMessage.value = "Device credential verification cancelled"
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         installSplashScreen()
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+
+        // Protect note contents and encrypted workspace from screen recording
+        // and caching in Android recent apps switcher snapshots.
+        window.setFlags(
+            android.view.WindowManager.LayoutParams.FLAG_SECURE,
+            android.view.WindowManager.LayoutParams.FLAG_SECURE
+        )
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (androidx.core.content.ContextCompat.checkSelfPermission(
@@ -84,8 +102,17 @@ class MainActivity : FragmentActivity() {
             val quickAction by pendingQuickAction
             val sharePayload by pendingSharePayload
 
+            val isReleaseBuild = remember {
+                (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0
+            }
+            val integrityResult = remember {
+                com.omnidocs.app.security.AppIntegrityGuard.lastCheckResult
+            }
+
             LaunchedEffect(appLockEnabled) {
-                if (appLockEnabled && !unlocked && biometricAuthManager.canAuthenticate()) {
+                if ((!isReleaseBuild || integrityResult.isValid) &&
+                    appLockEnabled && !unlocked && biometricAuthManager.canAuthenticate()
+                ) {
                     triggerBiometricAuth()
                 }
             }
@@ -96,25 +123,30 @@ class MainActivity : FragmentActivity() {
                     color = MaterialTheme.colorScheme.background
                 ) {
                     androidx.compose.foundation.layout.Box(modifier = Modifier.fillMaxSize()) {
-                        val startDestination = remember {
-                            if (onboardingPreferences.hasCompletedOnboarding.value ||
-                                pendingQuickAction.value != null ||
-                                pendingSharePayload.value != null
-                            ) {
-                                Screen.Home.route
-                            } else {
-                                Screen.Welcome.route
+                        if (isReleaseBuild && !integrityResult.isValid) {
+                            AppLockScreen(
+                                onUnlockClick = { finishAffinity() },
+                                errorMessage = "Security check failed: ${integrityResult.violation.description}. App access is blocked."
+                            )
+                        } else if (!appLockEnabled || unlocked) {
+                            val startDestination = remember {
+                                if (onboardingPreferences.hasCompletedOnboarding.value ||
+                                    pendingQuickAction.value != null ||
+                                    pendingSharePayload.value != null
+                                ) {
+                                    Screen.Home.route
+                                } else {
+                                    Screen.Welcome.route
+                                }
                             }
-                        }
-                        NotesNavHost(
-                            startDestination = startDestination,
-                            pendingQuickAction = quickAction,
-                            onConsumeQuickAction = { pendingQuickAction.value = null },
-                            pendingSharePayload = sharePayload,
-                            onConsumeSharePayload = { pendingSharePayload.value = null }
-                        )
-
-                        if (appLockEnabled && !unlocked) {
+                            NotesNavHost(
+                                startDestination = startDestination,
+                                pendingQuickAction = quickAction,
+                                onConsumeQuickAction = { pendingQuickAction.value = null },
+                                pendingSharePayload = sharePayload,
+                                onConsumeSharePayload = { pendingSharePayload.value = null }
+                            )
+                        } else {
                             AppLockScreen(
                                 onUnlockClick = { triggerBiometricAuth() },
                                 errorMessage = errorMsg
@@ -163,6 +195,8 @@ class MainActivity : FragmentActivity() {
                 } else {
                     @Suppress("DEPRECATION")
                     intent.getParcelableExtra(Intent.EXTRA_STREAM)
+                }?.takeIf {
+                    com.omnidocs.app.security.IncomingUriValidator.isSafeIncomingShareUri(this, it)
                 }
                 if (!text.isNullOrBlank() || streamUri != null) {
                     pendingSharePayload.value = ShareIntentPayload(
@@ -179,6 +213,8 @@ class MainActivity : FragmentActivity() {
                 } else {
                     @Suppress("DEPRECATION")
                     intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM) ?: emptyList()
+                }.filter {
+                    com.omnidocs.app.security.IncomingUriValidator.isSafeIncomingShareUri(this, it)
                 }
                 val subject = intent.getStringExtra(Intent.EXTRA_SUBJECT)
                     ?: intent.getStringExtra(Intent.EXTRA_TITLE)
@@ -196,6 +232,24 @@ class MainActivity : FragmentActivity() {
 
     private fun triggerBiometricAuth() {
         authErrorMessage.value = null
+        if (!biometricAuthManager.canAuthenticate()) {
+            val keyguardManager = getSystemService(android.content.Context.KEYGUARD_SERVICE) as? android.app.KeyguardManager
+            if (keyguardManager?.isDeviceSecure == true) {
+                @Suppress("DEPRECATION")
+                val confirmIntent = keyguardManager.createConfirmDeviceCredentialIntent(
+                    "Unlock OmniDocs",
+                    "Verify your device credentials to access your private notes"
+                )
+                if (confirmIntent != null) {
+                    deviceCredentialLauncher.launch(confirmIntent)
+                    return
+                }
+            }
+            // Fail closed: never bypass App Lock when appLockEnabled is true and
+            // device credentials are unavailable.
+            authErrorMessage.value = "Device screen lock or biometrics required to unlock OmniDocs"
+            return
+        }
         biometricAuthManager.authenticate(
             activity = this,
             onSuccess = {

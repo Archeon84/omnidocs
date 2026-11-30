@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import com.omnidocs.app.data.local.entity.ActionItemEntity
+import com.omnidocs.app.util.sanitizeForHtml
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -86,18 +87,18 @@ class EmailDraftService @Inject constructor() {
 
         // HTML version
         val htmlBuilder = StringBuilder()
-        htmlBuilder.append("<h3>Meeting Summary: $noteTitle</h3>")
-        htmlBuilder.append("<p><strong>Date:</strong> $formattedDate</p>")
+        htmlBuilder.append("<h3>Meeting Summary: ${sanitizeForHtml(noteTitle)}</h3>")
+        htmlBuilder.append("<p><strong>Date:</strong> ${sanitizeForHtml(formattedDate)}</p>")
 
         if (summary.isNotBlank()) {
             htmlBuilder.append("<h4>Executive Summary</h4>")
-            htmlBuilder.append("<p>${summary.trim().replace("\n", "<br/>")}</p>")
+            htmlBuilder.append("<p>${sanitizeForHtml(summary.trim()).replace("\n", "<br/>")}</p>")
         }
 
         if (decisions.isNotEmpty()) {
             htmlBuilder.append("<h4>Key Decisions</h4><ul>")
             decisions.forEach { d ->
-                htmlBuilder.append("<li>$d</li>")
+                htmlBuilder.append("<li>${sanitizeForHtml(d)}</li>")
             }
             htmlBuilder.append("</ul>")
         }
@@ -105,12 +106,12 @@ class EmailDraftService @Inject constructor() {
         if (actionItems.isNotEmpty()) {
             htmlBuilder.append("<h4>Action Items</h4><ol>")
             actionItems.forEach { item ->
-                val ownerStr = if (!item.owner.isNullOrBlank()) " <strong>(Owner: ${item.owner})</strong>" else ""
-                val dueStr = item.dueAt?.let { " - <em>Due: ${dateFormatter.format(Date(it))}</em>" } ?: ""
-                val priorityBadge = if (item.priority.lowercase() in listOf("high", "urgent")) " <span style='color:red;'>[${item.priority.uppercase()}]</span>" else ""
-                htmlBuilder.append("<li><strong>${item.title}</strong>$priorityBadge$ownerStr$dueStr")
+                val ownerStr = if (!item.owner.isNullOrBlank()) " <strong>(Owner: ${sanitizeForHtml(item.owner)})</strong>" else ""
+                val dueStr = item.dueAt?.let { " - <em>Due: ${sanitizeForHtml(dateFormatter.format(Date(it)))}</em>" } ?: ""
+                val priorityBadge = if (item.priority.lowercase() in listOf("high", "urgent")) " <span style='color:red;'>[${sanitizeForHtml(item.priority.uppercase())}]</span>" else ""
+                htmlBuilder.append("<li><strong>${sanitizeForHtml(item.title)}</strong>$priorityBadge$ownerStr$dueStr")
                 if (item.description.isNotBlank()) {
-                    htmlBuilder.append("<br/><small>${item.description}</small>")
+                    htmlBuilder.append("<br/><small>${sanitizeForHtml(item.description)}</small>")
                 }
                 htmlBuilder.append("</li>")
             }
@@ -120,7 +121,7 @@ class EmailDraftService @Inject constructor() {
         if (openQuestions.isNotEmpty()) {
             htmlBuilder.append("<h4>Open Questions</h4><ul>")
             openQuestions.forEach { q ->
-                htmlBuilder.append("<li>$q</li>")
+                htmlBuilder.append("<li>${sanitizeForHtml(q)}</li>")
             }
             htmlBuilder.append("</ul>")
         }

@@ -123,4 +123,93 @@ class WorkspaceExportServiceTest {
             assertNotNull(noteEntry)
         }
     }
+
+    @Test
+    fun testBuildWorkspaceZip_sanitizesExportedNoteHtml() = runBlocking {
+        val maliciousNote = NoteEntity(
+            id = "note_xss",
+            title = "XSS Test",
+            content = "<p>Safe</p><script>alert(1)</script><img src=x onerror=alert(2)>",
+            plainText = "Safe",
+            isPinned = false,
+            language = "en",
+            createdAt = 1000L,
+            updatedAt = 2000L,
+            imageUrl = null,
+            tags = "[]"
+        )
+
+        `when`(noteDao.getAllNotes()).thenReturn(flowOf(listOf(maliciousNote)))
+        `when`(actionItemDao.getAllActionItems()).thenReturn(flowOf(emptyList()))
+        `when`(graphEngine.buildGraph()).thenReturn(GraphData(emptyList(), emptyList()))
+
+        val zipFile = tempFolder.newFile("test_workspace_sanitize.zip")
+        exportService.buildWorkspaceZip(zipFile)
+
+        ZipFile(zipFile).use { zip ->
+            val htmlEntry = zip.getEntry("notes/html/XSS_Test.html")
+            assertNotNull(htmlEntry)
+            val html = zip.getInputStream(htmlEntry).bufferedReader().readText()
+            assertFalse(html.contains("<script>"))
+            assertFalse(html.contains("onerror"))
+            assertTrue(html.contains("<p>Safe</p>"))
+        }
+    }
+
+    @Test
+    fun testBuildWorkspaceZip_excludesDeletedNotesTasksAndEscapesYamlFrontmatter() = runBlocking {
+        val liveNote = NoteEntity(
+            id = "live_1",
+            title = "Line1\ninjected: true\n\"Quoted\"\\slash",
+            content = "<p>Body</p>",
+            plainText = "Body",
+            isPinned = false,
+            language = "en",
+            createdAt = 1000L,
+            updatedAt = 2000L,
+            imageUrl = null,
+            tags = "[]"
+        )
+        val liveTask = ActionItemEntity(
+            id = "t_live",
+            noteId = "live_1",
+            title = "Keep Task",
+            description = "",
+            owner = null,
+            dueAt = 2000L,
+            status = "pending",
+            priority = "medium",
+            createdAt = 1000L,
+            updatedAt = 2000L
+        )
+        val orphanTaskFromDeletedNote = ActionItemEntity(
+            id = "t_deleted",
+            noteId = "deleted_note_999",
+            title = "Leaked Deleted Task",
+            description = "",
+            owner = null,
+            dueAt = 2000L,
+            status = "pending",
+            priority = "high",
+            createdAt = 1000L,
+            updatedAt = 2000L
+        )
+
+        `when`(noteDao.getAllNotes()).thenReturn(flowOf(listOf(liveNote)))
+        `when`(actionItemDao.getAllActionItems()).thenReturn(flowOf(listOf(liveTask, orphanTaskFromDeletedNote)))
+        `when`(graphEngine.buildGraph()).thenReturn(GraphData(emptyList(), emptyList()))
+
+        val zipFile = tempFolder.newFile("test_workspace_orphan_filter.zip")
+        exportService.buildWorkspaceZip(zipFile)
+
+        ZipFile(zipFile).use { zip ->
+            val actionsText = zip.getInputStream(zip.getEntry("evidence/action_items.json")).bufferedReader().readText()
+            assertTrue(actionsText.contains("Keep Task"))
+            assertFalse(actionsText.contains("Leaked Deleted Task"))
+
+            val mdEntry = zip.entries().asSequence().first { it.name.startsWith("notes/") && it.name.endsWith(".md") }
+            val mdText = zip.getInputStream(mdEntry).bufferedReader().readText()
+            assertTrue(mdText.contains("""title: "Line1\ninjected: true\n\"Quoted\"\\slash""""))
+        }
+    }
 }

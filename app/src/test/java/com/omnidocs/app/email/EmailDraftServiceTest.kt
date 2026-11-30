@@ -83,4 +83,35 @@ class EmailDraftServiceTest {
         assertTrue(html.contains("<span style='color:red;'>[URGENT]</span>"))
         assertTrue(html.contains("<strong>(Owner: Alice Chen)</strong>"))
     }
+
+    @Test
+    fun testGenerateMeetingSummaryDraft_escapesHtmlInUserControlledFields() {
+        val item = ActionItemEntity(
+            id = "task_xss",
+            noteId = "note_xss",
+            title = "<img src=x onerror=alert(1)>",
+            description = "<script>alert('desc')</script>",
+            owner = "<b>Mallory</b>",
+            dueAt = null,
+            status = "pending",
+            priority = "urgent",
+            createdAt = 1000L,
+            updatedAt = 1000L
+        )
+        val draft = emailService.generateMeetingSummaryDraft(
+            noteTitle = "<script>alert('title')</script>",
+            summary = "Summary <svg onload=alert(1)>",
+            decisions = listOf("<iframe src='evil'>"),
+            actionItems = listOf(item),
+            openQuestions = listOf("<script>q()</script>")
+        )
+
+        val html = draft.bodyHtml
+        assertFalse(html.contains("<script>"))
+        assertFalse(html.contains("<img "))
+        assertFalse(html.contains("<svg "))
+        assertFalse(html.contains("<iframe "))
+        assertTrue(html.contains("&lt;script&gt;alert(&#x27;title&#x27;)&lt;/script&gt;"))
+        assertTrue(html.contains("&lt;img src=x onerror=alert(1)&gt;"))
+    }
 }

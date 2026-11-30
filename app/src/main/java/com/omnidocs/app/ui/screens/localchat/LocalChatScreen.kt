@@ -49,7 +49,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
-import coil.compose.AsyncImage
+import coil3.compose.AsyncImage
 import com.omnidocs.app.data.local.BUILTIN_PERSONAS
 import com.omnidocs.app.data.local.ChatPersona
 import com.omnidocs.app.data.local.LocalChatMessage

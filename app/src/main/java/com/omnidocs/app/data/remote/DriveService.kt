@@ -1,13 +1,15 @@
 package com.omnidocs.app.data.remote
 
 import android.content.Context
-import com.google.android.gms.auth.api.signin.GoogleSignIn
-import com.google.android.gms.auth.api.signin.GoogleSignInOptions
+import com.google.android.gms.auth.api.identity.AuthorizationRequest
+import com.google.android.gms.auth.api.identity.ClearTokenRequest
+import com.google.android.gms.auth.api.identity.Identity
 import com.google.android.gms.common.api.Scope
 import com.omnidocs.app.data.local.NoteDao
 import com.omnidocs.app.data.local.entity.NoteEntity
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -16,8 +18,6 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import android.util.Log
-import com.google.android.gms.auth.GoogleAuthException
-import com.google.android.gms.auth.GoogleAuthUtil
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 import javax.inject.Inject
@@ -40,6 +40,48 @@ class DriveService @Inject constructor(
     private val TAG = "DriveService"
     private val MULTIPART_BOUNDARY = "OmniDocsBoundary"
 
+    private val keyStoreManager: com.omnidocs.app.security.KeyStoreManager by lazy {
+        com.omnidocs.app.security.KeyStoreManager()
+    }
+
+    fun hasCloudPassphrase(): Boolean {
+        return try {
+            val prefs = context.getSharedPreferences(DRIVE_PREFS, Context.MODE_PRIVATE)
+            !prefs.getString(KEY_CLOUD_PASSPHRASE_ENC, null).isNullOrBlank()
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun setCloudPassphrase(passphrase: String) {
+        require(passphrase.length >= 8) { "Cloud encryption passphrase must be at least 8 characters" }
+        val enc = keyStoreManager.encryptString(passphrase)
+        context.getSharedPreferences(DRIVE_PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_CLOUD_PASSPHRASE_ENC, enc)
+            .apply()
+    }
+
+    fun clearCloudPassphrase() {
+        try {
+            context.getSharedPreferences(DRIVE_PREFS, Context.MODE_PRIVATE)
+                .edit()
+                .remove(KEY_CLOUD_PASSPHRASE_ENC)
+                .apply()
+        } catch (_: Exception) {}
+    }
+
+    private fun getCloudPassphrase(): String? {
+        return try {
+            val prefs = context.getSharedPreferences(DRIVE_PREFS, Context.MODE_PRIVATE)
+            val enc = prefs.getString(KEY_CLOUD_PASSPHRASE_ENC, null) ?: return null
+            keyStoreManager.decryptString(enc)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to decrypt stored cloud passphrase", e)
+            null
+        }
+    }
+
     private fun buildMultipartUploadBody(metadata: String, content: String): String {
         return buildString {
             append("--$MULTIPART_BOUNDARY\r\n")
@@ -52,18 +94,21 @@ class DriveService @Inject constructor(
         }
     }
 
+    @Volatile
+    private var lastAccessToken: String? = null
+
     private suspend fun getAccessToken(): String? = withContext(Dispatchers.IO) {
+        if (!isSignedIn()) return@withContext null
         try {
-            val account = GoogleSignIn.getLastSignedInAccount(context) ?: return@withContext null
-            val googleAccount = account.account ?: return@withContext null
-            GoogleAuthUtil.getToken(
-                context,
-                googleAccount,
-                "oauth2:https://www.googleapis.com/auth/drive.file"
-            )
-        } catch (e: GoogleAuthException) {
-            Log.e(TAG, "Auth error", e)
-            null
+            val result = Identity.getAuthorizationClient(context)
+                .authorize(createAuthorizationRequest())
+                .await()
+            if (result.hasResolution()) {
+                Log.w(TAG, "Drive authorization requires interactive resolution")
+                null
+            } else {
+                result.accessToken?.also { lastAccessToken = it }
+            }
         } catch (e: IOException) {
             Log.e(TAG, "Network error", e)
             null
@@ -105,7 +150,9 @@ class DriveService @Inject constructor(
                 client.newCall(requestBuilder.build()).execute().use { response ->
                     if (response.code == 401) {
                         try {
-                            GoogleAuthUtil.clearToken(context, token)
+                            Identity.getAuthorizationClient(context)
+                                .clearToken(ClearTokenRequest.builder().setToken(token).build())
+                                .await()
                         } catch (e: Exception) {
                             Log.w(TAG, "Failed to clear expired token", e)
                         }
@@ -134,7 +181,11 @@ class DriveService @Inject constructor(
                 return@withContext true
             }
 
-            val contentString = NoteCloudCodec.encode(notes)
+            val passphrase = getCloudPassphrase()
+                ?: throw CloudPassphraseRequiredException("Set a cloud encryption passphrase before syncing to Google Drive")
+
+            val plaintextJson = NoteCloudCodec.encode(notes)
+            val contentString = NoteCloudCodec.encryptEnvelope(plaintextJson, passphrase)
 
             // Find or create folder
             val folderId = findOrCreateFolder()
@@ -193,35 +244,49 @@ class DriveService @Inject constructor(
         }
     }
 
-    suspend fun readNotesFromCloud(): String? = withContext(Dispatchers.IO) {
+    suspend fun readNotesFromCloud(passphraseOverride: String? = null): String? = withContext(Dispatchers.IO) {
         try {
             val folderId = findOrCreateFolder()
             val fileId = findFile(folderId)
             if (fileId != null) {
-                makeRequest(
+                val raw = makeRequest(
                     "https://www.googleapis.com/drive/v3/files/$fileId?alt=media"
+                ) ?: return@withContext null
+                val passphrase = passphraseOverride ?: getCloudPassphrase()
+                NoteCloudCodec.decryptEnvelope(
+                    payload = raw,
+                    passphrase = passphrase,
+                    requireEncrypted = !passphrase.isNullOrBlank() || hasCloudPassphrase()
                 )
             } else {
                 null
             }
+        } catch (e: CloudPassphraseRequiredException) {
+            throw e
         } catch (e: Exception) {
             Log.e(TAG, "readNotesFromCloud failed", e)
             null
         }
     }
 
-    suspend fun syncFromCloud(): Boolean = withContext(Dispatchers.IO) {
+    suspend fun syncFromCloud(passphraseOverride: String? = null): Boolean = withContext(Dispatchers.IO) {
         try {
             val folderId = findOrCreateFolder()
             val fileId = findFile(folderId)
 
             if (fileId != null) {
-                val result = makeRequest(
+                val raw = makeRequest(
                     "https://www.googleapis.com/drive/v3/files/$fileId?alt=media"
                 )
 
-                if (result != null) {
-                    val cloudNotes = NoteCloudCodec.decode(result)
+                if (raw != null) {
+                    val passphrase = passphraseOverride ?: getCloudPassphrase()
+                    val decrypted = NoteCloudCodec.decryptEnvelope(
+                        payload = raw,
+                        passphrase = passphrase,
+                        requireEncrypted = !passphrase.isNullOrBlank() || hasCloudPassphrase()
+                    )
+                    val cloudNotes = NoteCloudCodec.decode(decrypted)
                     for (remote in cloudNotes) {
                         applyRemoteNote(remote)
                     }
@@ -232,6 +297,8 @@ class DriveService @Inject constructor(
             } else {
                 true // No file to restore from
             }
+        } catch (e: CloudPassphraseRequiredException) {
+            throw e
         } catch (e: Exception) {
             Log.e(TAG, "syncFromCloud failed", e)
             false
@@ -320,20 +387,53 @@ class DriveService @Inject constructor(
         return null
     }
 
+    fun markSignedIn(accessToken: String? = null) {
+        if (!accessToken.isNullOrBlank()) {
+            lastAccessToken = accessToken
+        }
+        try {
+            context.getSharedPreferences(DRIVE_PREFS, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_DRIVE_SIGNED_IN, true)
+                .apply()
+        } catch (_: Exception) {}
+    }
+
     fun isSignedIn(): Boolean {
-        return GoogleSignIn.getLastSignedInAccount(context) != null
+        return try {
+            context.getSharedPreferences(DRIVE_PREFS, Context.MODE_PRIVATE)
+                ?.getBoolean(KEY_DRIVE_SIGNED_IN, false) == true
+        } catch (_: Exception) {
+            false
+        }
     }
 
     fun signOut() {
-        val googleSignInClient = GoogleSignIn.getClient(context, createSignInOptions())
-        googleSignInClient.signOut()
+        clearCloudPassphrase()
+        val tokenToClear = lastAccessToken
+        lastAccessToken = null
+        try {
+            context.getSharedPreferences(DRIVE_PREFS, Context.MODE_PRIVATE)
+                .edit()
+                .remove(KEY_DRIVE_SIGNED_IN)
+                .apply()
+        } catch (_: Exception) {}
+        if (!tokenToClear.isNullOrBlank()) {
+            try {
+                Identity.getAuthorizationClient(context)
+                    .clearToken(ClearTokenRequest.builder().setToken(tokenToClear).build())
+            } catch (_: Exception) {}
+        }
     }
 
     companion object {
-        fun createSignInOptions(): GoogleSignInOptions {
-            return GoogleSignInOptions.Builder(GoogleSignInOptions.DEFAULT_SIGN_IN)
-                .requestEmail()
-                .requestScopes(Scope("https://www.googleapis.com/auth/drive.file"))
+        private const val DRIVE_PREFS = "drive_sync_prefs"
+        private const val KEY_CLOUD_PASSPHRASE_ENC = "cloud_sync_passphrase_enc"
+        private const val KEY_DRIVE_SIGNED_IN = "drive_signed_in"
+
+        fun createAuthorizationRequest(): AuthorizationRequest {
+            return AuthorizationRequest.builder()
+                .setRequestedScopes(listOf(Scope("https://www.googleapis.com/auth/drive.file")))
                 .build()
         }
     }

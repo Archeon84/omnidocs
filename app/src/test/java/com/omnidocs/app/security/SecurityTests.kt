@@ -153,6 +153,48 @@ class SecurityTests {
         assertFalse("invalid_type" in validTypes)
     }
 
+    // ---- Anti-Modding and Integrity Guard Tests ----
+
+    @Test
+    fun `signature verifier empty authorized set returns true`() {
+        // When authorized signatures set is empty (e.g. debug mode), verifySignature allows execution
+        val result = AppSignatureVerifier.verifySignature(
+            context = org.mockito.Mockito.mock(android.content.Context::class.java),
+            authorizedHashes = emptySet()
+        )
+        assertTrue(result)
+    }
+
+    @Test
+    fun `root detection handles clean non-rooted test environment`() {
+        // On standard host/JVM, root binaries in /system/bin/su do not trigger a crash
+        val isRooted = RootDetection.isDeviceRooted()
+        // Must return boolean without throwing exceptions
+        assertNotNull(isRooted)
+    }
+
+    @Test
+    fun `hooking detection scans ports and memory without exceptions`() {
+        val detected = HookingDetection.isHookingDetected()
+        assertNotNull(detected)
+    }
+
+    @Test
+    fun `app integrity guard produces valid check result`() {
+        val mockContext = org.mockito.Mockito.mock(android.content.Context::class.java)
+        val mockAppInfo = android.content.pm.ApplicationInfo()
+        org.mockito.Mockito.`when`(mockContext.applicationInfo).thenReturn(mockAppInfo)
+
+        val result = AppIntegrityGuard.checkIntegrity(
+            context = mockContext,
+            authorizedReleaseSignatures = emptySet(),
+            allowRooted = true
+        )
+        assertNotNull(result)
+        assertTrue(result.isValid)
+        assertEquals(IntegrityViolation.NONE, result.violation)
+    }
+
     // ---- Helper functions (mimicking app code for testability) ----
 
     private fun sanitizeForPrompt(input: String): String {

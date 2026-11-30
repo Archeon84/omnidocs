@@ -630,11 +630,28 @@ class EditorViewModel @Inject constructor(
                 val markdown = com.omnidocs.app.util.HtmlToMarkdown.convert(_content.value)
                 val safeName = note.title.take(50).replace(Regex("[^a-zA-Z0-9\\s-]"), "").trim().replace(Regex("\\s+"), "_")
                 val fileName = if (safeName.isNotEmpty()) "$safeName.md" else "note.md"
-                val dir = java.io.File(context.getExternalFilesDir(null), "exports")
+                val dir = java.io.File(context.cacheDir, "exports")
                 dir.mkdirs()
                 val file = java.io.File(dir, fileName)
                 file.writeText("# ${note.title}\n\n$markdown")
-                _snackbarEvent.tryEmit("Exported to: ${file.name}")
+                val uri = androidx.core.content.FileProvider.getUriForFile(
+                    context,
+                    "${context.packageName}.fileprovider",
+                    file
+                )
+                val shareIntent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                    type = "text/markdown"
+                    putExtra(android.content.Intent.EXTRA_STREAM, uri)
+                    putExtra(android.content.Intent.EXTRA_SUBJECT, note.title.ifBlank { "OmniDocs Note" })
+                    addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(
+                    android.content.Intent.createChooser(shareIntent, "Export Markdown").apply {
+                        addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                )
+                _snackbarEvent.tryEmit("Exported: ${file.name}")
             } catch (e: Exception) {
                 _snackbarEvent.tryEmit("Export failed: ${e.message ?: "Unknown error"}")
             }

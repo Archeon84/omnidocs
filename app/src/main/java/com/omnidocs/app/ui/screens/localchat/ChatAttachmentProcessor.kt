@@ -9,6 +9,7 @@ import android.util.Log
 import com.omnidocs.app.ai.PromptBudget
 import com.omnidocs.app.docimport.ConversionOutcome
 import com.omnidocs.app.docimport.DocumentConverterFactory
+import com.omnidocs.app.docimport.ImportStreamLimits
 import com.omnidocs.app.ocr.OcrEngineFactory
 import com.omnidocs.app.stt.SherpaOnnxSttEngine
 import com.omnidocs.app.stt.SttEngineFactory
@@ -28,6 +29,10 @@ private const val TAG = "ChatAttachmentProcessor"
 private const val MAX_ATTACHMENT_CHARS = 8000
 private const val SAMPLE_RATE_TARGET = 16000
 private const val MAX_AUDIO_DURATION_SECONDS = 180 // 3 minutes max for memory safety
+private const val MIN_WAV_SAMPLE_RATE = 8_000
+private const val MAX_WAV_SAMPLE_RATE = 192_000
+private const val MAX_WAV_CHANNELS = 8
+private const val MAX_WAV_PAYLOAD_BYTES = 32 * 1024 * 1024 // 32 MB hard heap ceiling
 
 /**
  * Handles offline on-device processing and text extraction for chat attachments:
@@ -64,10 +69,21 @@ class ChatAttachmentProcessor @Inject constructor(
             val dir = File(context.filesDir, "chat_attachments").apply { mkdirs() }
             val cleanName = originalFileName.replace("[^a-zA-Z0-9._-]".toRegex(), "_")
             val destFile = File(dir, "${UUID.randomUUID()}_$cleanName")
-            context.contentResolver.openInputStream(sourceUri)?.use { input ->
-                destFile.outputStream().use { output ->
-                    input.copyTo(output)
+            try {
+                context.contentResolver.openInputStream(sourceUri)?.use { input ->
+                    ImportStreamLimits.openBoundedStream(
+                        inputStream = input,
+                        maxBytes = ImportStreamLimits.MAX_BINARY_IMPORT_BYTES,
+                        fileName = originalFileName
+                    ).use { bounded ->
+                        destFile.outputStream().use { output ->
+                            bounded.copyTo(output)
+                        }
+                    }
                 }
+            } catch (e: Exception) {
+                destFile.delete()
+                throw e
             }
             destFile
         }
@@ -164,7 +180,7 @@ class ChatAttachmentProcessor @Inject constructor(
         return decodeViaMediaCodec(file)
     }
 
-    private fun tryParseWavFile(file: File): ByteArray? {
+    internal fun tryParseWavFile(file: File): ByteArray? {
         if (!file.exists() || file.length() < 44) return null
         return try {
             FileInputStream(file).use { fis ->
@@ -180,9 +196,26 @@ class ChatAttachmentProcessor @Inject constructor(
                 val sampleRate = buffer.getInt(24)
                 val bitsPerSample = buffer.getShort(34).toInt()
 
-                if (audioFormat != 1 || bitsPerSample != 16) return null // Only PCM 16-bit
+                if (audioFormat != 1 ||
+                    bitsPerSample != 16 ||
+                    channels !in 1..MAX_WAV_CHANNELS ||
+                    sampleRate !in MIN_WAV_SAMPLE_RATE..MAX_WAV_SAMPLE_RATE
+                ) {
+                    return null
+                }
 
-                val rawData = fis.readBytes()
+                val durationCappedBytes = sampleRate.toLong() * channels * 2L * MAX_AUDIO_DURATION_SECONDS
+                val maxReadBytes = minOf(MAX_WAV_PAYLOAD_BYTES.toLong(), durationCappedBytes).toInt()
+                val out = ByteArrayOutputStream(minOf(maxReadBytes, 65536))
+                val chunk = ByteArray(8192)
+                var remaining = maxReadBytes
+                while (remaining > 0) {
+                    val read = fis.read(chunk, 0, minOf(chunk.size, remaining))
+                    if (read <= 0) break
+                    out.write(chunk, 0, read)
+                    remaining -= read
+                }
+                val rawData = out.toByteArray()
                 resampleAndDownmixTo16kMono(rawData, sampleRate, channels)
             }
         } catch (_: Exception) {
@@ -277,7 +310,8 @@ class ChatAttachmentProcessor @Inject constructor(
         }
     }
 
-    private fun resampleAndDownmixTo16kMono(rawBytes: ByteArray, srcSampleRate: Int, channels: Int): ByteArray {
+    internal fun resampleAndDownmixTo16kMono(rawBytes: ByteArray, srcSampleRate: Int, channels: Int): ByteArray {
+        if (channels !in 1..MAX_WAV_CHANNELS || srcSampleRate <= 0) return ByteArray(0)
         val totalSamples = rawBytes.size / 2
         if (totalSamples == 0) return ByteArray(0)
         val shortBuf = ByteBuffer.wrap(rawBytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
@@ -286,6 +320,7 @@ class ChatAttachmentProcessor @Inject constructor(
 
         val monoSamples = if (channels > 1) {
             val monoLength = totalSamples / channels
+            if (monoLength <= 0) return ByteArray(0)
             val mono = ShortArray(monoLength)
             for (i in 0 until monoLength) {
                 var sum = 0
@@ -299,11 +334,13 @@ class ChatAttachmentProcessor @Inject constructor(
             allSamples
         }
 
+        val maxTargetSamples = SAMPLE_RATE_TARGET * MAX_AUDIO_DURATION_SECONDS
         val target16kSamples = if (srcSampleRate == SAMPLE_RATE_TARGET) {
-            monoSamples
+            if (monoSamples.size > maxTargetSamples) monoSamples.copyOf(maxTargetSamples) else monoSamples
         } else {
             val ratio = srcSampleRate.toDouble() / SAMPLE_RATE_TARGET.toDouble()
-            val outLen = (monoSamples.size / ratio).toInt().coerceAtLeast(1)
+            val rawOutLen = (monoSamples.size / ratio).toLong()
+            val outLen = rawOutLen.coerceIn(1L, maxTargetSamples.toLong()).toInt()
             val resampled = ShortArray(outLen)
             for (i in 0 until outLen) {
                 val srcIdx = i * ratio

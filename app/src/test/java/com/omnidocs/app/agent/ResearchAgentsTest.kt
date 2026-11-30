@@ -438,6 +438,7 @@ class ResearchAgentsTest {
             override fun getBlocksForSourceDocument(sourceDocId: String) = kotlinx.coroutines.flow.emptyFlow<List<com.omnidocs.app.data.local.entity.ContentBlockEntity>>()
             override suspend fun insertBlocks(blocks: List<com.omnidocs.app.data.local.entity.ContentBlockEntity>) {}
             override suspend fun insertBlock(block: com.omnidocs.app.data.local.entity.ContentBlockEntity) {}
+            override suspend fun countContentBlocks(): Int = 0
             override suspend fun deleteBlocksForNote(noteId: String) {}
             override suspend fun deleteBlocksForSourceDocument(sourceDocId: String) {}
         }

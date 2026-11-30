@@ -55,8 +55,8 @@
 -keep class kotlin.reflect.** { *; }
 
 # ---- SQLCipher ----
--keep class net.sqlcipher.** { *; }
--dontwarn net.sqlcipher.**
+-keep class net.zetetic.** { *; }
+-dontwarn net.zetetic.**
 
 # ---- OkHttp (ships its own consumer R8 rules; keeps would pin ~1MB unshrunk) ----
 -dontwarn okhttp3.**
@@ -148,12 +148,12 @@
     public <init>(android.content.Context,androidx.work.WorkerParameters);
 }
 
-# ---- OmniDocs Evidence-First Domain & Agent Tool Models ----
--keep class com.omnidocs.app.study.** { *; }
--keep class com.omnidocs.app.calendar.** { *; }
--keep class com.omnidocs.app.email.** { *; }
--keep class com.omnidocs.app.sync.** { *; }
--keep class com.omnidocs.app.vocabulary.** { *; }
+# ---- OmniDocs Security & Anti-Tamper Hardening ----
+-keep class com.omnidocs.app.security.AppSignatureVerifier { *; }
+-keep class com.omnidocs.app.security.RootDetection { *; }
+-keep class com.omnidocs.app.security.HookingDetection { *; }
+-keep class com.omnidocs.app.security.AntiDebugGuard { *; }
+-keep class com.omnidocs.app.security.AppIntegrityGuard { *; }
 -keep class com.omnidocs.app.agent.AgentTool** { *; }
 -keep interface com.omnidocs.app.agent.AgentTool { *; }
 

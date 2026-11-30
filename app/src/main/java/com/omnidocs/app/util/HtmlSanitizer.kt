@@ -52,9 +52,9 @@ object HtmlSanitizer {
             "hr", "style", "class"
         )
         .addProtocols("a", "href", "http", "https", "mailto", "tel")
-        .addProtocols("img", "src", "http", "https", "data", "content")
-        .addProtocols("audio", "src", "http", "https", "content")
-        .addProtocols("source", "src", "http", "https", "content")
+        .addProtocols("img", "src", "data", "content")
+        .addProtocols("audio", "src", "content")
+        .addProtocols("source", "src", "content")
         .preserveRelativeLinks(true)
 
     // Minimal safelist for plain text with basic formatting

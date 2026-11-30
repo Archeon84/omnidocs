@@ -423,8 +423,11 @@
                     detailEl.className = 'tooltip-detail';
                     var connCount = getNodeDegree(n.noteId);
                     var isHub = connCount >= 3 ? ' • Hub Note' : '';
-                    var tagStr = n.tags && n.tags.length ? '<br>#' + n.tags.map(function(t){ return escHtml(t); }).join(' #') : '';
-                    detailEl.innerHTML = n.wordCount + ' words • ' + connCount + ' connections' + isHub + tagStr;
+                    detailEl.textContent = n.wordCount + ' words • ' + connCount + ' connections' + isHub;
+                    if (n.tags && n.tags.length) {
+                        detailEl.appendChild(document.createElement('br'));
+                        detailEl.appendChild(document.createTextNode('#' + n.tags.join(' #')));
+                    }
                     tooltip.appendChild(titleEl);
                     tooltip.appendChild(detailEl);
                     tooltip.style.left = Math.min(W - 220, ev.clientX + 14) + 'px';

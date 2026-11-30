@@ -357,7 +357,9 @@ fun EditorScreen(
     LaunchedEffect(webViewRef, currentLanguage) {
         webViewRef?.let { wv ->
             val dir = if (currentLanguage == "ar") "rtl" else "auto"
-            wv.evaluateJavascript("setLanguage('$currentLanguage', '$dir')", null)
+            val langArg = org.json.JSONObject.quote(currentLanguage)
+            val dirArg = org.json.JSONObject.quote(dir)
+            wv.evaluateJavascript("setLanguage($langArg, $dirArg)", null)
         }
     }
 
@@ -567,7 +569,7 @@ fun EditorScreen(
                             onDismissRequest = { showOverflowMenu = false }
                         ) {
                             DropdownMenuItem(
-                                text = { Text("Language (${if (viewModel.currentLanguage.value == "ms") "BM" else "EN"})") },
+                                text = { Text("Language (${if (currentLanguage == "ms") "BM" else "EN"})") },
                                 onClick = { showOverflowMenu = false; showLanguageMenu = true },
                                 leadingIcon = { Icon(Icons.Default.Language, null) }
                             )
@@ -947,7 +949,7 @@ fun EditorScreen(
                         ListItem(
                             headlineContent = { Text(name) },
                             leadingContent = {
-                                if (viewModel.currentLanguage.value == code) {
+                                if (currentLanguage == code) {
                                     Icon(
                                         Icons.Default.Check,
                                         contentDescription = null,
@@ -1814,6 +1816,19 @@ fun RichTextEditor(
         factory = { context ->
             WebView(context).apply {
                 webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(
+                        view: WebView?,
+                        request: android.webkit.WebResourceRequest?
+                    ): Boolean = true
+
+                    override fun shouldInterceptRequest(
+                        view: WebView?,
+                        request: android.webkit.WebResourceRequest?
+                    ): android.webkit.WebResourceResponse? {
+                        return interceptUnsafeWebViewRequest(request, "${context.packageName}.fileprovider")
+                            ?: super.shouldInterceptRequest(view, request)
+                    }
+
                     override fun onPageFinished(view: WebView?, url: String?) {
                         super.onPageFinished(view, url)
                         // Apply theme colors and language/direction as soon as the page loads
@@ -1821,7 +1836,9 @@ fun RichTextEditor(
                             val themeJson = buildEditorThemeJson(colorScheme)
                             it.evaluateJavascript("setTheme($themeJson)", null)
                             val dir = if (language == "ar") "rtl" else "auto"
-                            it.evaluateJavascript("setLanguage('$language', '$dir')", null)
+                            val langArg = org.json.JSONObject.quote(language)
+                            val dirArg = org.json.JSONObject.quote(dir)
+                            it.evaluateJavascript("setLanguage($langArg, $dirArg)", null)
                         }
                         isPageReady = true
                     }
@@ -2024,6 +2041,37 @@ private fun MarkdownEditor(
     }
 }
 
+internal fun shouldBlockWebViewResourceRequest(
+    scheme: String?,
+    authority: String?,
+    allowedContentAuthority: String
+): Boolean {
+    val normalizedScheme = scheme?.trim()?.lowercase(java.util.Locale.ROOT) ?: return false
+    return when (normalizedScheme) {
+        "http", "https", "file", "ftp" -> true
+        "content" -> !authority.equals(allowedContentAuthority, ignoreCase = true)
+        else -> false
+    }
+}
+
+private fun interceptUnsafeWebViewRequest(
+    request: android.webkit.WebResourceRequest?,
+    allowedContentAuthority: String
+): android.webkit.WebResourceResponse? {
+    val url = request?.url ?: return null
+    if (shouldBlockWebViewResourceRequest(url.scheme, url.authority, allowedContentAuthority)) {
+        return android.webkit.WebResourceResponse(
+            "text/plain",
+            "UTF-8",
+            403,
+            "Forbidden",
+            emptyMap(),
+            java.io.ByteArrayInputStream(ByteArray(0))
+        )
+    }
+    return null
+}
+
 /** Read-only rendered markdown preview used in PREVIEW mode. Reuses the
  *  editor.html WebView styling by rendering flexmark HTML into the same
  *  contenteditable container, made non-editable. */
@@ -2048,7 +2096,22 @@ private fun MarkdownPreview(
             WebView(context).apply {
                 previewWebView = this
                 settings.javaScriptEnabled = true
+                settings.allowFileAccess = false
+                settings.allowContentAccess = false
                 webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(
+                        view: WebView?,
+                        request: android.webkit.WebResourceRequest?
+                    ): Boolean = true
+
+                    override fun shouldInterceptRequest(
+                        view: WebView?,
+                        request: android.webkit.WebResourceRequest?
+                    ): android.webkit.WebResourceResponse? {
+                        return interceptUnsafeWebViewRequest(request, "${context.packageName}.fileprovider")
+                            ?: super.shouldInterceptRequest(view, request)
+                    }
+
                     override fun onPageFinished(view: WebView?, url: String?) {
                         super.onPageFinished(view, url)
                         val themeJson = buildEditorThemeJson(colorScheme)

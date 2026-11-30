@@ -2,6 +2,7 @@ package com.omnidocs.app.ui.screens.auth
 
 import android.app.Activity
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
@@ -25,16 +26,26 @@ fun AuthScreen(
     val error by viewModel.error.collectAsState()
 
     val googleSignInLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.StartActivityForResult()
+        contract = ActivityResultContracts.StartIntentSenderForResult()
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
             viewModel.handleGoogleSignInResult(result.data)
+        } else {
+            viewModel.cancelPendingSignIn()
         }
     }
 
     LaunchedEffect(Unit) {
         viewModel.authSuccess.collect {
             onAuthSuccess()
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        viewModel.resolutionIntent.collect { pendingIntent ->
+            googleSignInLauncher.launch(
+                IntentSenderRequest.Builder(pendingIntent.intentSender).build()
+            )
         }
     }
 
@@ -103,10 +114,7 @@ fun AuthScreen(
 
             // Google sign-in button
             Button(
-                onClick = {
-                    val signInIntent = viewModel.getGoogleSignInIntent()
-                    googleSignInLauncher.launch(signInIntent)
-                },
+                onClick = { viewModel.startGoogleSignIn() },
                 modifier = Modifier.fillMaxWidth(),
                 enabled = !isLoading
             ) {

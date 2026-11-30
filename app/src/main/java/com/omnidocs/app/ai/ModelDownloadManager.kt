@@ -24,7 +24,7 @@ import kotlinx.coroutines.sync.withLock
 
 private const val TAG = "ModelDownloadManager"
 
-/** Allowed hostnames for model downloads (SSRF protection). */
+/** Exact allowed hostnames for model downloads (SSRF protection). */
 private val ALLOWED_DOWNLOAD_HOSTS = setOf(
     "github.com",
     "objects.githubusercontent.com",
@@ -32,6 +32,15 @@ private val ALLOWED_DOWNLOAD_HOSTS = setOf(
     "release-assets.githubusercontent.com",
     "huggingface.co",
     "hf.co",
+    "cdn-lfs.hf.co",
+    "cdn-lfs.huggingface.co",
+    "cdn-lfs-us-1.hf.co",
+    "cdn-lfs-eu-1.hf.co",
+)
+
+private val ALLOWED_DOWNLOAD_HOST_SUFFIXES = setOf(
+    ".githubusercontent.com",
+    ".xethub.hf.co",
 )
 
 data class ModelInfo(
@@ -58,8 +67,7 @@ class ModelDownloadManager @Inject constructor(
     private val _downloadState = MutableStateFlow<DownloadState>(DownloadState.Idle)
     val downloadState: StateFlow<DownloadState> = _downloadState.asStateFlow()
 
-    @Volatile
-    private var downloadCancelled = false
+    private val cancelledModelIds = ConcurrentHashMap.newKeySet<String>()
 
     private val modelsDir = File(context.filesDir, "models")
 
@@ -68,14 +76,16 @@ class ModelDownloadManager @Inject constructor(
     }
 
     /**
-     * Validate that a URL's hostname is in the allowed list.
-     * Prevents SSRF attacks via malicious redirects.
+     * Validate that a URL uses HTTPS and its hostname is in the allowed list.
+     * Prevents SSRF attacks and cleartext MITM via malicious redirects.
      */
     private fun validateDownloadUrl(url: URL): Boolean {
-        val host = url.host?.lowercase() ?: return false
-        return ALLOWED_DOWNLOAD_HOSTS.any { allowed ->
-            host == allowed || host.endsWith(".$allowed")
+        if (!url.protocol.equals("https", ignoreCase = true)) {
+            return false
         }
+        val host = url.host?.lowercase() ?: return false
+        return host in ALLOWED_DOWNLOAD_HOSTS ||
+            ALLOWED_DOWNLOAD_HOST_SUFFIXES.any { suffix -> host.endsWith(suffix) }
     }
 
     /**
@@ -264,7 +274,7 @@ class ModelDownloadManager @Inject constructor(
             try {
                 Log.d(TAG, "Starting download for ${model.name}")
                 state.value = DownloadState.Downloading(model.id, 0f)
-                downloadCancelled = false
+                cancelledModelIds.remove(model.id)
                 ModelDownloadService.start(context, model.name)
 
                 val file = File(modelsDir, model.fileName)
@@ -362,7 +372,7 @@ class ModelDownloadManager @Inject constructor(
 
                         while (input.read(buffer).also { bytesRead = it } != -1) {
                             // Check for cancellation (called from deleteModel())
-                            if (downloadCancelled) {
+                            if (model.id in cancelledModelIds) {
                                 Log.d(TAG, "Download cancelled for ${model.name}")
                                 tmpFile.delete()
                                 state.value = DownloadState.Idle
@@ -470,8 +480,8 @@ class ModelDownloadManager @Inject constructor(
     }
 
     fun deleteModel(model: ModelInfo) {
-        // Signal any in-progress download to abort
-        downloadCancelled = true
+        // Signal any in-progress download of this model to abort without disturbing others
+        cancelledModelIds.add(model.id)
         ModelDownloadService.stop(context)
 
         val file = File(modelsDir, model.fileName)
@@ -513,7 +523,7 @@ class ModelDownloadManager @Inject constructor(
             try {
                 Log.d(TAG, "Starting STT model download: ${model.name}")
                 _sttDownloadState.value = DownloadState.Downloading(model.id, 0f)
-                downloadCancelled = false
+                cancelledModelIds.remove(model.id)
                 ModelDownloadService.start(context, model.name)
 
                 val tmpFile = File(modelsDir, "${model.fileName}.tmp")
@@ -569,7 +579,7 @@ class ModelDownloadManager @Inject constructor(
                         var lastEmitTime = 0L
 
                         while (input.read(buffer).also { bytesRead = it } != -1) {
-                            if (downloadCancelled) {
+                            if (model.id in cancelledModelIds) {
                                 tmpFile.delete()
                                 _sttDownloadState.value = DownloadState.Idle
                                 return@withContext
@@ -613,20 +623,12 @@ class ModelDownloadManager @Inject constructor(
                     Log.d(TAG, "STT checksum verified for ${model.name}")
                 }
 
-                // Extract tar.bz2
+                // Extract tar.bz2 safely in-process using Commons Compress with ZipSlip and symlink checks
                 _sttDownloadState.value = DownloadState.Downloading(model.id, 99f)
-                val process = ProcessBuilder("tar", "xjf", tmpFile.absolutePath, "-C", modelsDir.absolutePath)
-                    .redirectErrorStream(true)
-                    .start()
-                val exitCode = process.waitFor()
+                extractTarBz2Safely(tmpFile, modelsDir)
                 tmpFile.delete()
 
-                if (exitCode != 0) {
-                    _sttDownloadState.value = DownloadState.Error(model.id, "Extraction failed")
-                    return@withContext
-                }
-
-                // Validate extracted directory is within modelsDir (path traversal protection)
+                // Validate extracted directory is within modelsDir
                 val extractedDir = File(modelsDir, model.extractedDirName).canonicalFile
                 if (!extractedDir.path.startsWith(modelsDir.canonicalPath + File.separator)) {
                     Log.e(TAG, "Path traversal detected in STT archive: ${model.extractedDirName}")
@@ -673,7 +675,7 @@ class ModelDownloadManager @Inject constructor(
      * Delete an STT model and its extracted files.
      */
     fun deleteSttModel(model: SttModelInfo) {
-        downloadCancelled = true
+        cancelledModelIds.add(model.id)
         val dir = File(modelsDir, model.extractedDirName)
         if (dir.exists()) dir.deleteRecursively()
         val tmpFile = File(modelsDir, "${model.fileName}.tmp")
@@ -713,7 +715,7 @@ class ModelDownloadManager @Inject constructor(
      * Delete an embedding model and its checksum sidecar.
      */
     fun deleteEmbeddingModel(model: ModelInfo) {
-        downloadCancelled = true
+        cancelledModelIds.add(model.id)
         val file = File(modelsDir, model.fileName)
         if (file.exists()) {
             file.delete()
@@ -755,6 +757,51 @@ class ModelDownloadManager @Inject constructor(
     }
 
     // ---- Checksum sidecar helpers ----
+
+    private fun extractTarBz2Safely(archiveFile: File, destDir: File) {
+        val canonicalRoot = destDir.canonicalFile
+        val maxEntries = 2_000
+        val maxTotalBytes = 8L * 1024 * 1024 * 1024 // 8 GB
+        var entryCount = 0
+        var totalBytes = 0L
+
+        org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream(
+            archiveFile.inputStream().buffered()
+        ).use { bzIn ->
+            org.apache.commons.compress.archivers.tar.TarArchiveInputStream(bzIn).use { tarIn ->
+                var entry = tarIn.nextTarEntry
+                val buffer = ByteArray(8192)
+                while (entry != null) {
+                    if (++entryCount > maxEntries) {
+                        throw SecurityException("Archive exceeds max entry limit ($maxEntries)")
+                    }
+                    if (entry.isSymbolicLink || entry.isLink) {
+                        throw SecurityException("Archive contains disallowed link entry: ${entry.name}")
+                    }
+                    val target = File(canonicalRoot, entry.name).canonicalFile
+                    if (!target.path.startsWith(canonicalRoot.path + File.separator) && target != canonicalRoot) {
+                        throw SecurityException("Path traversal detected in archive entry: ${entry.name}")
+                    }
+                    if (entry.isDirectory) {
+                        target.mkdirs()
+                    } else {
+                        target.parentFile?.mkdirs()
+                        FileOutputStream(target).use { out ->
+                            var read: Int
+                            while (tarIn.read(buffer).also { read = it } != -1) {
+                                totalBytes += read
+                                if (totalBytes > maxTotalBytes) {
+                                    throw SecurityException("Archive exceeds max extracted size ($maxTotalBytes bytes)")
+                                }
+                                out.write(buffer, 0, read)
+                            }
+                        }
+                    }
+                    entry = tarIn.nextTarEntry
+                }
+            }
+        }
+    }
 
     private fun getChecksumFile(modelFile: File): File {
         return File(modelsDir, "${modelFile.name}.sha256")

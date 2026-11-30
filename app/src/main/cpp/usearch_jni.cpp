@@ -7,6 +7,8 @@
 #include <mutex>
 #include <fstream>
 #include <algorithm>
+#include <sys/ptrace.h>
+#include <unistd.h>
 
 #include "usearch/usearch.hpp"
 
@@ -119,6 +121,10 @@ Java_com_omnidocs_app_search_ann_USearchNative_nativeInit(
     JNIEnv* env, jclass,
     jint dimensions, jint connectivity, jint expansionAdd, jint expansionSearch) {
     try {
+#ifndef DEBUG
+        // Anti-debugging: attach ptrace to prevent external debugger/frida attachment in release builds
+        ptrace(PTRACE_TRACEME, 0, 1, 0);
+#endif
         auto* ctx = new USearchIndexContext(
             static_cast<size_t>(dimensions),
             connectivity, expansionAdd, expansionSearch

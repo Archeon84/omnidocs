@@ -6,11 +6,13 @@ import android.content.Context
 import android.content.res.Configuration
 import android.util.Log
 import com.google.ai.edge.litertlm.Backend
+import com.google.ai.edge.litertlm.BackendType
 import com.google.ai.edge.litertlm.Content
 import com.google.ai.edge.litertlm.Conversation
 import com.google.ai.edge.litertlm.ConversationConfig
 import com.google.ai.edge.litertlm.Engine
 import com.google.ai.edge.litertlm.EngineConfig
+import com.google.ai.edge.litertlm.Modality
 import com.google.ai.edge.litertlm.SamplerConfig
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
@@ -32,9 +34,34 @@ import javax.inject.Inject
 import javax.inject.Provider
 import javax.inject.Singleton
 
+private typealias LiteRtModelInfo = com.google.ai.edge.litertlm.ModelInfo
+
 private const val TAG = "LiteRtLmService"
 private const val LOAD_TIMEOUT_MS = 60_000L
 private const val GENERATE_TIMEOUT_MS = 240_000L
+
+/** Runtime capabilities discovered via LiteRT-LM's pre-load ModelInfo API. */
+data class RuntimeModelMetadata(
+    val maxContextTokens: Int,
+    val supportsGpu: Boolean,
+    val supportsVision: Boolean,
+    val supportsAudio: Boolean,
+    val isDynamicContext: Boolean
+)
+
+internal object LiteRtModelPolicy {
+    fun resolveEffectiveContextTokens(ramBudgetTokens: Int, modelMaxContextTokens: Int?): Int {
+        return if (modelMaxContextTokens != null && modelMaxContextTokens > 0) {
+            minOf(ramBudgetTokens, modelMaxContextTokens)
+        } else {
+            ramBudgetTokens
+        }
+    }
+
+    fun shouldAttemptGpuBackend(metadata: RuntimeModelMetadata?): Boolean {
+        return metadata == null || metadata.supportsGpu
+    }
+}
 
 @Singleton
 class LiteRtLmService @Inject constructor(
@@ -74,6 +101,9 @@ class LiteRtLmService @Inject constructor(
     @Volatile
     private var lastStopReasonCode: Int = StopReason.UNKNOWN
 
+    @Volatile
+    private var loadedModelMetadata: RuntimeModelMetadata? = null
+
     init {
         context.registerComponentCallbacks(this)
         Log.d(TAG, "LiteRtLmService initialized with Google LiteRT-LM runtime")
@@ -88,6 +118,31 @@ class LiteRtLmService @Inject constructor(
     fun wasPromptTruncated(): Boolean = lastPromptTruncated
 
     fun lastStopReason(): Int = lastStopReasonCode
+
+    fun getLoadedModelMetadata(): RuntimeModelMetadata? = loadedModelMetadata
+
+    /**
+     * Inspect `.litertlm` bundle capabilities before allocating the inference engine.
+     * Returns null for legacy `.task` models or unreadable files.
+     */
+    fun inspectModelMetadata(modelPath: String): RuntimeModelMetadata? {
+        return try {
+            LiteRtModelInfo.from(modelPath).use { info ->
+                val modalities = info.inputModalities()
+                val textBackends = info.supportedBackends(Modality.TEXT)
+                RuntimeModelMetadata(
+                    maxContextTokens = info.maxContextTokens(),
+                    supportsGpu = BackendType.GPU in textBackends,
+                    supportsVision = modalities.vision,
+                    supportsAudio = modalities.audio,
+                    isDynamicContext = info.isDynamicContext()
+                )
+            }
+        } catch (e: Throwable) {
+            Log.d(TAG, "ModelInfo introspection unavailable for $modelPath: ${e.message}")
+            null
+        }
+    }
 
     /**
      * Compute maximum safe context tokens based on device RAM.
@@ -163,40 +218,63 @@ class LiteRtLmService @Inject constructor(
 
                     Log.d(TAG, "Loading LiteRT model: ${model.name} from $modelPath (${file.length() / 1024 / 1024}MB)")
 
-                    val maxTokens = computeMaxContextTokens(model)
+                    val runtimeMeta = inspectModelMetadata(modelPath)
+                    val maxTokens = LiteRtModelPolicy.resolveEffectiveContextTokens(
+                        ramBudgetTokens = computeMaxContextTokens(model),
+                        modelMaxContextTokens = runtimeMeta?.maxContextTokens
+                    )
+                    if (runtimeMeta != null) {
+                        Log.d(
+                            TAG,
+                            "ModelInfo: maxCtx=${runtimeMeta.maxContextTokens} (clamped=$maxTokens), " +
+                                "gpu=${runtimeMeta.supportsGpu}, vision=${runtimeMeta.supportsVision}, " +
+                                "audio=${runtimeMeta.supportsAudio}, dynamicCtx=${runtimeMeta.isDynamicContext}"
+                        )
+                    }
+                    val attemptGpu = LiteRtModelPolicy.shouldAttemptGpuBackend(runtimeMeta)
                     val cacheDir = File(context.cacheDir, "litertlm").apply { mkdirs() }.absolutePath
 
                     val initialized = withContext(Dispatchers.IO) {
                         withTimeoutOrNull(LOAD_TIMEOUT_MS) {
                             var eng: Engine? = null
-                            try {
-                                // 1. Attempt GPU acceleration first for maximum mobile performance
-                                Log.d(TAG, "Attempting LiteRT-LM initialization with GPU backend (maxTokens=$maxTokens)...")
-                                val gpuConfig = EngineConfig(
-                                    modelPath = modelPath,
-                                    backend = Backend.GPU(),
-                                    maxNumTokens = maxTokens,
-                                    cacheDir = cacheDir
-                                )
-                                val gpuEng = Engine(gpuConfig)
-                                eng = gpuEng
-                                gpuEng.initialize()
-
-                                // Probe GPU execution with a test conversation to verify OpenCL runtime compatibility
-                                val probeConv = gpuEng.createConversation()
+                            var gpuInitialized = false
+                            if (attemptGpu) {
                                 try {
-                                    probeConv.sendMessageAsync("hi", maxOutputToken = 1).collect { }
-                                } finally {
-                                    try { probeConv.close() } catch (_: Exception) {}
-                                }
+                                    // 1. Attempt GPU acceleration first for maximum mobile performance
+                                    Log.d(TAG, "Attempting LiteRT-LM initialization with GPU backend (maxTokens=$maxTokens)...")
+                                    val gpuConfig = EngineConfig(
+                                        modelPath = modelPath,
+                                        backend = Backend.GPU(),
+                                        maxNumTokens = maxTokens,
+                                        cacheDir = cacheDir
+                                    )
+                                    val gpuEng = Engine(gpuConfig)
+                                    eng = gpuEng
+                                    gpuEng.initialize()
 
-                                engine = gpuEng
-                                Log.d(TAG, "GPU backend initialized and verified successfully")
+                                    // Probe GPU execution with a test conversation to verify OpenCL runtime compatibility
+                                    val probeConv = gpuEng.createConversation()
+                                    try {
+                                        probeConv.sendMessageAsync("hi", maxOutputToken = 1).collect { }
+                                    } finally {
+                                        try { probeConv.close() } catch (_: Exception) {}
+                                    }
+
+                                    engine = gpuEng
+                                    gpuInitialized = true
+                                    Log.d(TAG, "GPU backend initialized and verified successfully")
+                                } catch (gpuError: Throwable) {
+                                    try { eng?.close() } catch (_: Exception) {}
+                                    eng = null
+                                    Log.w(TAG, "GPU backend failed verification: ${gpuError.message}. Falling back to CPU backend...", gpuError)
+                                }
+                            } else {
+                                Log.d(TAG, "ModelInfo indicates GPU backend unsupported for ${model.id}; using CPU backend directly")
+                            }
+
+                            if (gpuInitialized) {
                                 true
-                            } catch (gpuError: Throwable) {
-                                try { eng?.close() } catch (_: Exception) {}
-                                eng = null
-                                Log.w(TAG, "GPU backend failed verification: ${gpuError.message}. Falling back to CPU backend...", gpuError)
+                            } else {
                                 try {
                                     val cpuConfig = EngineConfig(
                                         modelPath = modelPath,
@@ -219,6 +297,7 @@ class LiteRtLmService @Inject constructor(
 
                     modelLoaded = initialized
                     loadedModelId = if (initialized) model.id else null
+                    loadedModelMetadata = if (initialized) runtimeMeta else null
                     Log.d(TAG, "LiteRT-LM model load result for ${model.id}: $initialized")
                     initialized
                 }
@@ -446,6 +525,7 @@ class LiteRtLmService @Inject constructor(
                     engine = null
                     modelLoaded = false
                     loadedModelId = null
+                    loadedModelMetadata = null
                     Log.d(TAG, "LiteRT-LM engine closed and freed")
                 } catch (e: Exception) {
                     Log.e(TAG, "Error closing LiteRT-LM engine", e)

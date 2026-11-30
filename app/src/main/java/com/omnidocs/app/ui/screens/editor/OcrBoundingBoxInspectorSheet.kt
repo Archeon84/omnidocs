@@ -31,12 +31,14 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import com.omnidocs.app.security.IncomingUriValidator
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil.compose.AsyncImage
-import coil.request.ImageRequest
+import coil3.compose.AsyncImage
+import coil3.request.ImageRequest
+import coil3.request.crossfade
 import com.omnidocs.app.data.local.entity.ContentBlockEntity
 import org.json.JSONObject
 import java.io.File
@@ -161,7 +163,11 @@ fun OcrBoundingBoxInspectorSheet(
             Spacer(modifier = Modifier.height(12.dp))
 
             // Visual Canvas with bounding box overlays
-            if (imageUrl != null && File(imageUrl).exists() || imageUrl?.startsWith("http") == true || imageUrl?.startsWith("content://") == true) {
+            val context = LocalContext.current
+            val isSafeImage = remember(imageUrl, context) {
+                IncomingUriValidator.isSafeInspectorImageUrl(context, imageUrl)
+            }
+            if (isSafeImage && imageUrl != null) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()

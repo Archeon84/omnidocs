@@ -16,10 +16,13 @@ import dagger.hilt.android.EntryPointAccessors
 import dagger.hilt.components.SingletonComponent
 import kotlinx.coroutines.runBlocking
 
+import com.omnidocs.app.security.SecurityPreferences
+
 @EntryPoint
 @InstallIn(SingletonComponent::class)
 interface WidgetEntryPoint {
     fun noteDao(): NoteDao
+    fun securityPreferences(): SecurityPreferences
 }
 
 /**
@@ -38,6 +41,7 @@ class OmniDocsWidgetViewsFactory(
 
     private var notes: List<NoteEntity> = emptyList()
     private var noteDao: NoteDao? = null
+    private var securityPreferences: SecurityPreferences? = null
 
     override fun onCreate() {
         try {
@@ -46,19 +50,21 @@ class OmniDocsWidgetViewsFactory(
                 WidgetEntryPoint::class.java
             )
             noteDao = entryPoint.noteDao()
+            securityPreferences = entryPoint.securityPreferences()
         } catch (_: Exception) {
             // Best-effort initialization; will retry in onDataSetChanged
         }
     }
 
     override fun onDataSetChanged() {
-        if (noteDao == null) {
+        if (noteDao == null || securityPreferences == null) {
             try {
                 val entryPoint = EntryPointAccessors.fromApplication(
                     context.applicationContext,
                     WidgetEntryPoint::class.java
                 )
                 noteDao = entryPoint.noteDao()
+                securityPreferences = entryPoint.securityPreferences()
             } catch (_: Exception) {
                 return
             }
@@ -86,37 +92,59 @@ class OmniDocsWidgetViewsFactory(
 
         val views = RemoteViews(context.packageName, R.layout.widget_note_item)
 
+        val isLocked = securityPreferences?.isAppLockEnabled?.value == true
+
         // Title
-        val displayTitle = if (note.title.isNotBlank()) note.title else "Untitled Note"
+        val displayTitle = if (isLocked) {
+            "Locked Note"
+        } else if (note.title.isNotBlank()) {
+            note.title
+        } else {
+            "Untitled Note"
+        }
         views.setTextViewText(R.id.widget_note_title, displayTitle)
 
-        // Snippet (first 140 chars of clean plain text)
-        val snippet = note.plainText.trim().replace("\\s+".toRegex(), " ")
-        if (snippet.isNotBlank()) {
+        // Snippet (first 140 chars of clean plain text, or hidden/redacted if App Lock is enabled)
+        if (isLocked) {
             views.setViewVisibility(R.id.widget_note_snippet, View.VISIBLE)
-            views.setTextViewText(R.id.widget_note_snippet, snippet.take(140))
+            views.setTextViewText(R.id.widget_note_snippet, "OmniDocs is locked • Tap to authenticate")
         } else {
-            views.setViewVisibility(R.id.widget_note_snippet, View.GONE)
+            val snippet = note.plainText.trim().replace("\\s+".toRegex(), " ")
+            if (snippet.isNotBlank()) {
+                views.setViewVisibility(R.id.widget_note_snippet, View.VISIBLE)
+                views.setTextViewText(R.id.widget_note_snippet, snippet.take(140))
+            } else {
+                views.setViewVisibility(R.id.widget_note_snippet, View.GONE)
+            }
         }
 
-        // Relative timestamp
-        val relativeTime = DateUtils.getRelativeTimeSpanString(
-            note.updatedAt,
-            System.currentTimeMillis(),
-            DateUtils.MINUTE_IN_MILLIS,
-            DateUtils.FORMAT_ABBREV_RELATIVE
-        ).toString()
-        views.setTextViewText(R.id.widget_note_time, relativeTime)
+        // Relative timestamp & pin indicator (redacted when App Lock is enabled)
+        if (isLocked) {
+            views.setViewVisibility(R.id.widget_note_time, View.GONE)
+            views.setViewVisibility(R.id.widget_note_pin_icon, View.GONE)
+        } else {
+            views.setViewVisibility(R.id.widget_note_time, View.VISIBLE)
+            val relativeTime = DateUtils.getRelativeTimeSpanString(
+                note.updatedAt,
+                System.currentTimeMillis(),
+                DateUtils.MINUTE_IN_MILLIS,
+                DateUtils.FORMAT_ABBREV_RELATIVE
+            ).toString()
+            views.setTextViewText(R.id.widget_note_time, relativeTime)
 
-        // Pinned icon indicator
-        views.setViewVisibility(
-            R.id.widget_note_pin_icon,
-            if (note.isPinned) View.VISIBLE else View.GONE
-        )
+            views.setViewVisibility(
+                R.id.widget_note_pin_icon,
+                if (note.isPinned) View.VISIBLE else View.GONE
+            )
+        }
 
-        // Fill-in Intent for deep-linking directly into EditorScreen for this note
+        // Fill-in Intent for deep-linking directly into EditorScreen (or generic unlock when locked)
         val fillInIntent = Intent().apply {
-            data = Uri.parse("omnidocs://note/${note.id}")
+            data = if (isLocked) {
+                Uri.parse("omnidocs://quick_action/home")
+            } else {
+                Uri.parse("omnidocs://note/${note.id}")
+            }
         }
         views.setOnClickFillInIntent(R.id.widget_note_item_root, fillInIntent)
 

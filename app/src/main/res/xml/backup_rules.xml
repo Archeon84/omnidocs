@@ -1,14 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
 <full-backup-content>
-    <!-- Exclude SQLCipher database and hardware-bound KeyStore encrypted prefs:
-         Android KeyStore keys are never backed up, so restoring notes_database
-         without its hardware key would render it undecryptable on a new device.
-         Users restore encrypted workspaces via Google Drive Sync or Local Backup. -->
-    <include domain="file" path="attachments" />
-    <include domain="file" path="recordings" />
+    <!-- Exclude SQLCipher database, KeyStore-encrypted prefs, security settings, and unencrypted media.
+         Users restore encrypted workspaces via Local Backup or encrypted Cloud Sync. -->
     <exclude domain="database" path="notes_database" />
     <exclude domain="database" path="notes_database-wal" />
     <exclude domain="database" path="notes_database-shm" />
     <exclude domain="sharedpref" path="crypto_prefs.xml" />
+    <exclude domain="sharedpref" path="security_prefs.xml" />
+    <exclude domain="sharedpref" path="local_backup_prefs.xml" />
+    <exclude domain="sharedpref" path="drive_sync_prefs.xml" />
+    <exclude domain="file" path="attachments" />
+    <exclude domain="file" path="chat_attachments" />
+    <exclude domain="file" path="recordings" />
+    <exclude domain="file" path="ann_indices" />
     <exclude domain="file" path="models" />
 </full-backup-content>

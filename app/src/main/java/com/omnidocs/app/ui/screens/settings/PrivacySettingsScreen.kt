@@ -31,11 +31,13 @@ fun PrivacySettingsScreen(
     dashboardViewModel: PrivacyDashboardViewModel = hiltViewModel()
 ) {
     val context = LocalContext.current
-    val securityPreferences = remember { SecurityPreferences(context) }
-    val biometricAuthManager = remember { BiometricAuthManager(context) }
+    val securityPreferences = dashboardViewModel.securityPreferences
+        ?: remember { SecurityPreferences(context) }
+    val canAuthenticate = remember(dashboardViewModel) {
+        dashboardViewModel.canAuthenticate() || BiometricAuthManager(context).canAuthenticate()
+    }
 
     val isAppLockEnabled by securityPreferences.isAppLockEnabled.collectAsState()
-    val canAuthenticate = remember { biometricAuthManager.canAuthenticate() }
 
     val localOnlyProcessing by securityPreferences.localOnlyProcessing.collectAsState()
     val cloudOptIn by securityPreferences.cloudOptIn.collectAsState()
@@ -128,7 +130,10 @@ fun PrivacySettingsScreen(
                         }
                         Switch(
                             checked = isAppLockEnabled,
-                            onCheckedChange = { securityPreferences.setAppLockEnabled(it) },
+                            onCheckedChange = { enabled ->
+                                securityPreferences.setAppLockEnabled(enabled)
+                                com.omnidocs.app.widget.OmniDocsWidgetManager.notifyDataChanged(context)
+                            },
                             enabled = canAuthenticate
                         )
                     }

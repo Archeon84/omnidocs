@@ -61,10 +61,33 @@ class RecordingStorage @Inject constructor(
     }
 
     /**
+     * Resolve a storageKey to a File guaranteed to reside directly inside recordingsDir,
+     * or null if the key attempts path traversal or contains path separators.
+     */
+    internal fun resolveSafeRecordingFile(storageKey: String): File? {
+        if (storageKey.isBlank() ||
+            storageKey == "." ||
+            storageKey == ".." ||
+            storageKey.contains('/') ||
+            storageKey.contains('\\') ||
+            storageKey.contains("..")
+        ) {
+            return null
+        }
+        val baseCanonical = recordingsDir.canonicalPath
+        val file = File(recordingsDir, storageKey)
+        val fileCanonical = file.canonicalPath
+        if (!fileCanonical.startsWith(baseCanonical + File.separator)) {
+            return null
+        }
+        return file
+    }
+
+    /**
      * Get the File object for a stored recording.
      */
     fun getRecordingFile(storageKey: String): File? {
-        val file = File(recordingsDir, storageKey)
+        val file = resolveSafeRecordingFile(storageKey) ?: return null
         return if (file.exists()) file else null
     }
 
@@ -73,7 +96,7 @@ class RecordingStorage @Inject constructor(
      * @return true if deleted, false if not found
      */
     fun deleteRecording(storageKey: String): Boolean {
-        val file = File(recordingsDir, storageKey)
+        val file = resolveSafeRecordingFile(storageKey) ?: return false
         val deleted = file.delete()
         if (deleted) {
             Log.d(TAG, "Deleted recording: $storageKey")
@@ -85,7 +108,7 @@ class RecordingStorage @Inject constructor(
      * Compute SHA-256 hash of a recording file for integrity verification.
      */
     fun computeHash(storageKey: String): String? {
-        val file = File(recordingsDir, storageKey) ?: return null
+        val file = resolveSafeRecordingFile(storageKey) ?: return null
         if (!file.exists()) return null
 
         val digest = MessageDigest.getInstance("SHA-256")

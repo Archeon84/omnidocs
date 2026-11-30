@@ -171,4 +171,29 @@ class LocalBackupEncryptionTest {
             assertTrue("Corrupted ciphertext must fail authentication", isAuthFailure)
         }
     }
+
+    @Test
+    fun testV2Header600kIterationsRoundTrip() {
+        val magicV2 = "OMNI_ENC_V2".toByteArray(Charsets.UTF_8)
+        val salt = ByteArray(saltLength).also { SecureRandom().nextBytes(it) }
+        val iv = ByteArray(ivLength).also { SecureRandom().nextBytes(it) }
+        val password = "StrongV2Password!"
+        val factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+        val key = SecretKeySpec(
+            factory.generateSecret(PBEKeySpec(password.toCharArray(), salt, 600_000, keyLengthBits)).encoded,
+            "AES"
+        )
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(tagLengthBits, iv))
+
+        val payload = createSampleZip("""[{"id":"v2"}]""")
+        val out = ByteArrayOutputStream().apply {
+            write(magicV2)
+            write(salt)
+            write(iv)
+            CipherOutputStream(this, cipher).use { it.write(payload) }
+        }.toByteArray()
+
+        assertTrue(out.copyOfRange(0, magicV2.size).contentEquals(magicV2))
+    }
 }

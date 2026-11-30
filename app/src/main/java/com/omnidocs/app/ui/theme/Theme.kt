@@ -437,18 +437,17 @@ fun NotesAppTheme(
         }
     }
 
-    MaterialTheme(
-        colorScheme = colorScheme,
-        typography = Typography,
-        shapes = AppShapes
-    ) {
-        Crossfade(
-            targetState = currentTheme,
-            animationSpec = tween(durationMillis = 300),
-            label = "themeTransition"
-        ) {
-            content()
-        }
+    Crossfade(
+        targetState = colorScheme,
+        animationSpec = tween(durationMillis = 300),
+        label = "themeTransition"
+    ) { animatedScheme ->
+        MaterialTheme(
+            colorScheme = animatedScheme,
+            typography = Typography,
+            shapes = AppShapes,
+            content = content
+        )
     }
 }
 

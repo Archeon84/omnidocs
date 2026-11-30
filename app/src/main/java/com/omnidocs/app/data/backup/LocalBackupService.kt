@@ -9,6 +9,7 @@ import com.omnidocs.app.data.local.NotesDatabase
 import com.omnidocs.app.data.local.RecordingDao
 import com.omnidocs.app.data.local.entity.NoteEntity
 import com.omnidocs.app.data.local.entity.RecordingEntity
+import com.omnidocs.app.security.IncomingUriValidator
 import com.omnidocs.app.voice.RecordingStorage
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
@@ -42,11 +43,13 @@ import androidx.room.withTransaction
 private const val TAG = "LocalBackupService"
 private const val SCHEMA_VERSION = 3
 
-private val MAGIC_HEADER = "OMNI_ENC_V1".toByteArray(Charsets.UTF_8)
+private val MAGIC_HEADER_V1 = "OMNI_ENC_V1".toByteArray(Charsets.UTF_8)
+private val MAGIC_HEADER_V2 = "OMNI_ENC_V2".toByteArray(Charsets.UTF_8)
 private const val SALT_LENGTH_BYTES = 16
 private const val IV_LENGTH_BYTES = 12
 private const val TAG_LENGTH_BITS = 128
-private const val PBKDF2_ITERATIONS = 65536
+private const val PBKDF2_ITERATIONS_V1 = 65536
+private const val PBKDF2_ITERATIONS_V2 = 600_000
 private const val KEY_LENGTH_BITS = 256
 
 // Restore hard limits: a crafted backup selected by the user must not be able to
@@ -101,19 +104,28 @@ class LocalBackupService @Inject constructor(
      * Check if a backup archive at the given URI is encrypted with AES-256-GCM.
      */
     fun isEncryptedBackup(sourceUri: Uri): Boolean {
+        return readEncryptionVersion(sourceUri) != null
+    }
+
+    private fun readEncryptionVersion(sourceUri: Uri): Int? {
         return try {
             context.contentResolver.openInputStream(sourceUri)?.use { input ->
-                val magic = ByteArray(MAGIC_HEADER.size)
+                val magic = ByteArray(MAGIC_HEADER_V2.size)
                 var totalRead = 0
                 while (totalRead < magic.size) {
                     val read = input.read(magic, totalRead, magic.size - totalRead)
                     if (read == -1) break
                     totalRead += read
                 }
-                totalRead == MAGIC_HEADER.size && magic.contentEquals(MAGIC_HEADER)
-            } ?: false
+                if (totalRead != MAGIC_HEADER_V2.size) return null
+                when {
+                    magic.contentEquals(MAGIC_HEADER_V2) -> 2
+                    magic.contentEquals(MAGIC_HEADER_V1) -> 1
+                    else -> null
+                }
+            }
         } catch (e: Exception) {
-            false
+            null
         }
     }
 
@@ -283,7 +295,7 @@ class LocalBackupService @Inject constructor(
                 val salt = ByteArray(SALT_LENGTH_BYTES).also { SecureRandom().nextBytes(it) }
                 val iv = ByteArray(IV_LENGTH_BYTES).also { SecureRandom().nextBytes(it) }
 
-                val keySpec = PBEKeySpec(password!!.toCharArray(), salt, PBKDF2_ITERATIONS, KEY_LENGTH_BITS)
+                val keySpec = PBEKeySpec(password!!.toCharArray(), salt, PBKDF2_ITERATIONS_V2, KEY_LENGTH_BITS)
                 val factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
                 val secretKey = SecretKeySpec(factory.generateSecret(keySpec).encoded, "AES")
 
@@ -294,7 +306,7 @@ class LocalBackupService @Inject constructor(
                     ?: throw Exception("Failed to open encrypted backup destination")
 
                 destOs.use { out ->
-                    out.write(MAGIC_HEADER)
+                    out.write(MAGIC_HEADER_V2)
                     out.write(salt)
                     out.write(iv)
                     CipherOutputStream(out, cipher).use { cipherOut ->
@@ -332,21 +344,23 @@ class LocalBackupService @Inject constructor(
             val restoredKeys = mutableSetOf<String>()
             var audioFileCount = 0
 
-            // Determine if archive is encrypted
-            val isEncrypted = isEncryptedBackup(sourceUri)
+            // Determine if archive is encrypted and which KDF version it uses
+            val encryptionVersion = readEncryptionVersion(sourceUri)
+            val isEncrypted = encryptionVersion != null
 
             if (isEncrypted) {
                 if (password.isNullOrBlank()) {
                     return@withContext BackupResult(false, "Password required: this backup is encrypted with AES-256-GCM")
                 }
 
+                val kdfIterations = if (encryptionVersion == 2) PBKDF2_ITERATIONS_V2 else PBKDF2_ITERATIONS_V1
                 tempRestoreZip = File(context.cacheDir, "restore_temp_${System.currentTimeMillis()}.zip")
                 try {
                     context.contentResolver.openInputStream(sourceUri).use { input ->
                         if (input == null) throw Exception("Failed to open backup file")
 
                         // Skip magic header
-                        val magic = ByteArray(MAGIC_HEADER.size)
+                        val magic = ByteArray(MAGIC_HEADER_V2.size)
                         readFully(input, magic)
 
                         // Read salt and IV
@@ -356,7 +370,7 @@ class LocalBackupService @Inject constructor(
                         val iv = ByteArray(IV_LENGTH_BYTES)
                         readFully(input, iv)
 
-                        val keySpec = PBEKeySpec(password.toCharArray(), salt, PBKDF2_ITERATIONS, KEY_LENGTH_BITS)
+                        val keySpec = PBEKeySpec(password.toCharArray(), salt, kdfIterations, KEY_LENGTH_BITS)
                         val factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
                         val secretKey = SecretKeySpec(factory.generateSecret(keySpec).encoded, "AES")
 
@@ -411,6 +425,11 @@ class LocalBackupService @Inject constructor(
                 if (recordingsArray != null) {
                     for (i in 0 until recordingsArray.length()) {
                         val o = recordingsArray.getJSONObject(i)
+                        val rawStorageKey = o.getString("storageKey")
+                        if (!isValidStorageKey(rawStorageKey)) {
+                            Log.w(TAG, "Skipping recording entry with unsafe storageKey during restore")
+                            continue
+                        }
                         // Restore the deleted timestamp verbatim: a recording that was
                         // soft-deleted before this backup must stay deleted after restore.
                         // (Backup writes 0 for never-deleted recordings.)
@@ -419,7 +438,7 @@ class LocalBackupService @Inject constructor(
                             id = o.getString("id"),
                             noteId = o.optString("noteId"),
                             filename = o.getString("filename"),
-                            storageKey = o.getString("storageKey"),
+                            storageKey = rawStorageKey,
                             durationMs = o.getLong("durationMs"),
                             language = o.optString("language"),
                             processingMode = o.optString("processingMode", "local"),
@@ -452,7 +471,9 @@ class LocalBackupService @Inject constructor(
                             language = o.getString("language"),
                             createdAt = o.getLong("createdAt"),
                             updatedAt = o.getLong("updatedAt"),
-                            imageUrl = o.optString("imageUrl", "").ifEmpty { null },
+                            imageUrl = IncomingUriValidator.sanitizeImportedImageUrl(
+                                o.optString("imageUrl", "").ifEmpty { null }
+                            ),
                             attachments = o.optString("attachments", "[]"),
                             // Dirty on purpose: the cloud never acknowledged this
                             // row. Marking it synced would skip the next upload
@@ -524,8 +545,11 @@ class LocalBackupService @Inject constructor(
                                 else -> null
                             }
                         }
+                        // Audit events are append-only: use INSERT OR IGNORE so restored
+                        // archives cannot overwrite or tamper with existing audit history.
+                        val insertVerb = if (table == "audit_events") "INSERT OR IGNORE" else "INSERT OR REPLACE"
                         db.execSQL(
-                            "INSERT OR REPLACE INTO $table (${cols.joinToString(",")}) VALUES ($placeholders)",
+                            "$insertVerb INTO $table (${cols.joinToString(",")}) VALUES ($placeholders)",
                             values.toTypedArray()
                         )
                     }
@@ -618,15 +642,25 @@ class LocalBackupService @Inject constructor(
         return out.toByteArray()
     }
 
-    /** Keep only the last path segment and reject anything that could escape the recordings dir. */
-    private fun safeFileName(name: String): String {
-        val clean = name.replace('\\', '/').substringAfterLast('/')
-        return if (clean.contains("..") || clean.isEmpty()) "" else clean
-    }
-
     private fun appVersionName(): String = try {
         context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "1.0"
     } catch (e: Exception) {
         "1.0"
+    }
+
+    companion object {
+        /** Keep only the last path segment and reject anything that could escape the recordings dir. */
+        internal fun safeFileName(name: String): String {
+            val clean = name.replace('\\', '/').substringAfterLast('/')
+            return if (clean.contains("..") || clean.isEmpty() || clean == ".") "" else clean
+        }
+
+        /** Returns true only when a persisted storageKey is a plain, non-traversing basename. */
+        internal fun isValidStorageKey(storageKey: String): Boolean {
+            return storageKey.isNotEmpty() &&
+                !storageKey.contains('/') &&
+                !storageKey.contains('\\') &&
+                safeFileName(storageKey) == storageKey
+        }
     }
 }

@@ -32,8 +32,8 @@ import com.omnidocs.app.data.local.entity.SavedSearchEntity
 import com.omnidocs.app.data.local.entity.SourceDocumentEntity
 import com.omnidocs.app.data.local.entity.SpeakerEntity
 import com.omnidocs.app.data.local.entity.TranscriptSegmentEntity
-import net.sqlcipher.database.SQLiteDatabase
-import net.sqlcipher.database.SupportFactory
+import net.zetetic.database.sqlcipher.SQLiteDatabase
+import net.zetetic.database.sqlcipher.SupportOpenHelperFactory
 import java.io.File
 import java.security.SecureRandom
 
@@ -153,12 +153,12 @@ abstract class NotesDatabase : RoomDatabase() {
         fun getDatabase(context: Context): NotesDatabase {
             return INSTANCE ?: synchronized(this) {
                 // Initialize SQLCipher native libraries (only once)
-                SQLiteDatabase.loadLibs(context)
+                System.loadLibrary("sqlcipher")
 
                 // Derive encryption passphrase
                 val passwordResult = getEncryptionPassword(context)
                 val password = passwordResult.passphrase
-                val passphraseBytes = SQLiteDatabase.getBytes(password.toCharArray())
+                val passphraseBytes = password.toByteArray(Charsets.UTF_8)
 
                 // If the database file exists, verify that our current passphrase
                 // can open it. This handles the case where the passphrase was rotated
@@ -169,10 +169,24 @@ abstract class NotesDatabase : RoomDatabase() {
                     try {
                         val testDb = SQLiteDatabase.openDatabase(
                             dbFile.absolutePath, password, null,
-                            SQLiteDatabase.OPEN_READONLY
+                            SQLiteDatabase.OPEN_READONLY, null
                         )
                         testDb.close()
                     } catch (e: Exception) {
+                        // Only archive and regenerate if the error positively indicates
+                        // a key mismatch or unrecoverable database corruption. Transient
+                        // lock or I/O errors must NOT cause destructive re-initialization.
+                        val msg = e.message ?: ""
+                        val isKeyOrCorruptionError = e is android.database.sqlite.SQLiteException &&
+                            (msg.contains("file is not a database", ignoreCase = true) ||
+                             msg.contains("encrypted", ignoreCase = true) ||
+                             msg.contains("corrupt", ignoreCase = true))
+
+                        if (!isKeyOrCorruptionError) {
+                            Log.e(TAG, "Transient or non-corruption error while testing database open; preserving existing DB", e)
+                            throw e
+                        }
+
                         // A restored device restores both the encrypted database and
                         // SharedPreferences, but the AndroidKeyStore key that guarded the
                         // passphrase is NOT restored. Decrypting then silently generates a
@@ -183,32 +197,31 @@ abstract class NotesDatabase : RoomDatabase() {
                         // the app can launch and restore from cloud sync or local backup.
                         val timestamp = System.currentTimeMillis()
                         val archivedFile = File(dbFile.parentFile, "notes_database.unrecoverable.$timestamp")
-                        dbFile.renameTo(archivedFile)
+                        val renamed = dbFile.renameTo(archivedFile)
+                        if (!renamed) {
+                            Log.e(TAG, "Failed to rename unrecoverable database file ${dbFile.name}; aborting reset to protect data")
+                            throw e
+                        }
                         File(dbFile.absolutePath + "-wal").renameTo(File(archivedFile.absolutePath + "-wal"))
                         File(dbFile.absolutePath + "-shm").renameTo(File(archivedFile.absolutePath + "-shm"))
 
                         Log.e(TAG, "Database cannot be opened with available KeyStore material. Preserved existing DB as ${archivedFile.name} and initialized fresh database.", e)
 
-                        // Persist the new passphrase for the fresh database
+                        // Persist the new passphrase for the fresh database using KeyStore encryption only.
                         val rawPass = password.removePrefix("omnidocs_db_")
                         val prefs = context.getSharedPreferences("crypto_prefs", Context.MODE_PRIVATE)
-                        val keyStoreManager = try { com.omnidocs.app.security.KeyStoreManager() } catch (ex: Exception) { null }
-                        if (keyStoreManager != null) {
-                            try {
-                                val enc = keyStoreManager.encryptString(rawPass)
-                                prefs.edit().putString(KEY_KEYSTORE_ENCRYPTED, enc).apply()
-                            } catch (ex: Exception) {
-                                prefs.edit().putString(KEY_LEGACY, rawPass).apply()
-                            }
-                        } else {
-                            prefs.edit().putString(KEY_LEGACY, rawPass).apply()
-                        }
+                        val keyStoreManager = com.omnidocs.app.security.KeyStoreManager()
+                        val enc = keyStoreManager.encryptString(rawPass)
+                        prefs.edit()
+                            .putString(KEY_KEYSTORE_ENCRYPTED, enc)
+                            .remove(KEY_LEGACY)
+                            .apply()
                     }
                 }
 
-                // SupportFactory wraps SQLCipher's database to implement Room's
+                // SupportOpenHelperFactory wraps SQLCipher's database to implement Room's
                 // SupportSQLiteOpenHelper interface — this is the official integration path.
-                val factory = SupportFactory(passphraseBytes)
+                val factory = SupportOpenHelperFactory(passphraseBytes)
 
                 val instance = Room.databaseBuilder(
                     context.applicationContext,
@@ -280,25 +293,20 @@ abstract class NotesDatabase : RoomDatabase() {
             //    proving this passphrase is the original one for a fresh install. If a DB
             //    file IS present but we could not recover its passphrase (restored prefs +
             //    unavailable KeyStore), generating a fresh one must stay unverified so the
-            //    open-check below refuses to delete the user's workspace. The generated
+            //    open-check above refuses to delete the user's workspace. The generated
             //    passphrase is NOT persisted in that case either, so a later launch with a
             //    working KeyStore can still recover the original blob instead of clobbering it.
+            //    Never persist new passphrases in plaintext SharedPreferences.
             if (passphrase == null) {
                 val bytes = ByteArray(32)
                 SecureRandom().nextBytes(bytes)
                 passphrase = Base64.encodeToString(bytes, Base64.NO_WRAP)
                 verified = !context.getDatabasePath("notes_database").exists()
                 if (verified) {
-                    if (keyStoreManager != null) {
-                        try {
-                            val enc = keyStoreManager.encryptString(passphrase)
-                            prefs.edit().putString(KEY_KEYSTORE_ENCRYPTED, enc).apply()
-                        } catch (e: Exception) {
-                            prefs.edit().putString(KEY_LEGACY, passphrase).apply()
-                        }
-                    } else {
-                        prefs.edit().putString(KEY_LEGACY, passphrase).apply()
-                    }
+                    val ks = keyStoreManager
+                        ?: throw IllegalStateException("AndroidKeyStore unavailable; cannot store database passphrase securely")
+                    val enc = ks.encryptString(passphrase)
+                    prefs.edit().putString(KEY_KEYSTORE_ENCRYPTED, enc).apply()
                 }
             }
 

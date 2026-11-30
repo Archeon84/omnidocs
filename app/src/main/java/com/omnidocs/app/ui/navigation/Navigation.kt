@@ -44,7 +44,7 @@ sealed class Screen(val route: String) {
     object Editor : Screen("editor?noteId={noteId}&highlight={highlight}&templateId={templateId}") {
         fun createRoute(noteId: String? = null, highlight: String? = null, templateId: String? = null): String {
             val params = mutableListOf<String>()
-            if (noteId != null) params.add("noteId=$noteId")
+            if (noteId != null) params.add("noteId=${android.net.Uri.encode(noteId)}")
             if (highlight != null) params.add("highlight=${android.net.Uri.encode(highlight)}")
             if (templateId != null) params.add("templateId=${android.net.Uri.encode(templateId)}")
             return if (params.isEmpty()) "editor" else "editor?" + params.joinToString("&")
@@ -64,7 +64,7 @@ sealed class Screen(val route: String) {
     object PrivacyDashboard : Screen("privacy_dashboard")
     object Study : Screen("study?noteId={noteId}") {
         fun createRoute(noteId: String? = null): String {
-            return if (noteId != null) "study?noteId=$noteId" else "study"
+            return if (noteId != null) "study?noteId=${android.net.Uri.encode(noteId)}" else "study"
         }
     }
     object LocalChat : Screen("local_chat")

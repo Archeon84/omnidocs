@@ -1,13 +1,16 @@
 package com.omnidocs.app.ui.screens.ocr
 
 import android.Manifest
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.ContextWrapper
 import android.graphics.Rect
 import android.net.Uri
 import android.util.Log
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.*
@@ -38,11 +41,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.hilt.navigation.compose.hiltViewModel
-import coil.compose.AsyncImage
-import coil.request.ImageRequest
+import coil3.compose.AsyncImage
+import coil3.request.ImageRequest
+import coil3.request.crossfade
 import com.google.accompanist.permissions.ExperimentalPermissionsApi
 import com.google.accompanist.permissions.isGranted
 import com.google.accompanist.permissions.rememberPermissionState
+import com.google.mlkit.vision.documentscanner.GmsDocumentScannerOptions
+import com.google.mlkit.vision.documentscanner.GmsDocumentScanning
+import com.google.mlkit.vision.documentscanner.GmsDocumentScanningResult
 import com.omnidocs.app.ocr.OcrBlock
 import com.omnidocs.app.ocr.OcrHtmlBuilder
 import kotlinx.coroutines.launch
@@ -114,6 +121,33 @@ fun OcrScreen(
     ) { bitmap ->
         bitmap?.let {
             viewModel.recognizeTextFromBitmap(it)
+        }
+    }
+
+    val documentScannerClient = remember {
+        val options = GmsDocumentScannerOptions.Builder()
+            .setGalleryImportAllowed(true)
+            .setPageLimit(10)
+            .setResultFormats(GmsDocumentScannerOptions.RESULT_FORMAT_JPEG)
+            .setScannerMode(GmsDocumentScannerOptions.SCANNER_MODE_FULL)
+            .build()
+        GmsDocumentScanning.getClient(options)
+    }
+
+    val documentScannerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val scanResult = GmsDocumentScanningResult.fromActivityResultIntent(result.data)
+            val pageUris = scanResult?.pages?.map { it.imageUri }.orEmpty()
+            if (pageUris.size == 1) {
+                val pageUri = pageUris.first()
+                viewModel.setImageUri(pageUri)
+                viewModel.recognizeTextFromImage(pageUri)
+            } else if (pageUris.size > 1) {
+                viewModel.setImageUri(pageUris.first())
+                viewModel.batchRecognizeText(pageUris)
+            }
         }
     }
 
@@ -445,6 +479,40 @@ fun OcrScreen(
 
                 Spacer(modifier = Modifier.height(8.dp))
 
+                // ML Kit Document Scanner (auto edge detection, perspective crop, multi-page)
+                Button(
+                    onClick = {
+                        val activity = context.findActivity()
+                        if (activity == null) {
+                            scope.launch {
+                                snackbarHostState.showSnackbar("Unable to launch document scanner")
+                            }
+                            return@Button
+                        }
+                        documentScannerClient.getStartScanIntent(activity)
+                            .addOnSuccessListener { intentSender ->
+                                documentScannerLauncher.launch(
+                                    IntentSenderRequest.Builder(intentSender).build()
+                                )
+                            }
+                            .addOnFailureListener { e ->
+                                Log.w(TAG, "Document scanner unavailable", e)
+                                scope.launch {
+                                    snackbarHostState.showSnackbar(
+                                        "Document scanner unavailable: ${e.message ?: "Play Services required"}"
+                                    )
+                                }
+                            }
+                    },
+                    modifier = Modifier.fillMaxWidth().height(48.dp)
+                ) {
+                    Icon(Icons.Default.DocumentScanner, null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Smart Document Scan (Auto Crop)", style = MaterialTheme.typography.labelMedium)
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+
                 // Batch scan button
                 OutlinedButton(
                     onClick = { batchGalleryLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
@@ -614,6 +682,7 @@ fun OcrScreen(
     }
 }
 
+@androidx.annotation.OptIn(ExperimentalGetImage::class)
 @Composable
 fun LiveCameraOcrView(
     onTextDetected: (String, String) -> Unit,
@@ -723,4 +792,10 @@ fun LiveCameraOcrView(
             modifier = Modifier.fillMaxSize()
         )
     }
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
 }

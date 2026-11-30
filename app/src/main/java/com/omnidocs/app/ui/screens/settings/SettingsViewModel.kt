@@ -6,7 +6,6 @@ import android.net.Uri
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.google.android.gms.auth.api.signin.GoogleSignIn
 import com.omnidocs.app.ai.DownloadState
 import com.omnidocs.app.ai.LlamaCppService
 import com.omnidocs.app.ai.ModelDownloadManager
@@ -49,6 +48,14 @@ class SettingsViewModel @Inject constructor(
     private val _isSignedIn = MutableStateFlow(false)
     val isSignedIn: StateFlow<Boolean> = _isSignedIn.asStateFlow()
 
+    private val _hasCloudPassphrase = MutableStateFlow(driveService.hasCloudPassphrase())
+    val hasCloudPassphrase: StateFlow<Boolean> = _hasCloudPassphrase.asStateFlow()
+
+    fun setCloudPassphrase(passphrase: String) {
+        driveService.setCloudPassphrase(passphrase)
+        _hasCloudPassphrase.value = driveService.hasCloudPassphrase()
+    }
+
     private val _isSyncing = MutableStateFlow(false)
     val isSyncing: StateFlow<Boolean> = _isSyncing.asStateFlow()
 
@@ -85,7 +92,7 @@ class SettingsViewModel @Inject constructor(
     }
 
     fun checkSignInStatus() {
-        _isSignedIn.value = GoogleSignIn.getLastSignedInAccount(context) != null
+        _isSignedIn.value = driveService.isSignedIn()
         _syncMessage.value = null
     }
 
@@ -98,9 +105,17 @@ class SettingsViewModel @Inject constructor(
                 val msg = when {
                     stats.syncedCount > 0 -> "Synced ${stats.syncedCount} changes"
                     stats.conflictCount > 0 -> "${stats.conflictCount} conflicts need review"
-                    stats.failedCount > 0 -> "Sync failed"
+                    stats.failedCount > 0 -> if (!driveService.hasCloudPassphrase()) {
+                        "Set a cloud encryption passphrase before syncing"
+                    } else {
+                        "Sync failed"
+                    }
                     else -> "Already up to date"
                 }
+                _syncMessage.value = msg
+                _snackbarEvent.tryEmit(msg)
+            } catch (e: com.omnidocs.app.data.remote.CloudPassphraseRequiredException) {
+                val msg = e.message ?: "Cloud encryption passphrase required"
                 _syncMessage.value = msg
                 _snackbarEvent.tryEmit(msg)
             } catch (e: Exception) {
@@ -113,13 +128,21 @@ class SettingsViewModel @Inject constructor(
         }
     }
 
-    fun syncFromCloud() {
+    fun syncFromCloud(passphrase: String? = null) {
         viewModelScope.launch {
             _isSyncing.value = true
             _syncMessage.value = null
             try {
-                val success = driveService.syncFromCloud()
+                if (!passphrase.isNullOrBlank()) {
+                    driveService.setCloudPassphrase(passphrase)
+                    _hasCloudPassphrase.value = driveService.hasCloudPassphrase()
+                }
+                val success = driveService.syncFromCloud(passphrase)
                 val msg = if (success) "Notes restored from Google Drive" else "Restore failed"
+                _syncMessage.value = msg
+                _snackbarEvent.tryEmit(msg)
+            } catch (e: com.omnidocs.app.data.remote.CloudPassphraseRequiredException) {
+                val msg = e.message ?: "Cloud encryption passphrase required"
                 _syncMessage.value = msg
                 _snackbarEvent.tryEmit(msg)
             } catch (e: Exception) {
@@ -135,6 +158,7 @@ class SettingsViewModel @Inject constructor(
     fun signOut() {
         driveService.signOut()
         _isSignedIn.value = false
+        _hasCloudPassphrase.value = false
         _syncMessage.value = "Signed out"
         _snackbarEvent.tryEmit("Signed out")
     }

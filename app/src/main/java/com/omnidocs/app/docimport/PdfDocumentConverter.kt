@@ -32,10 +32,22 @@ class PdfDocumentConverter : DocumentConverter {
             val inputStream = context.contentResolver.openInputStream(uri)
                 ?: return ConversionOutcome.Failure("Couldn't open \"$fileName\"")
 
-            val text = inputStream.use { stream ->
+            val text = ImportStreamLimits.openBoundedStream(
+                inputStream = inputStream,
+                maxBytes = ImportStreamLimits.MAX_BINARY_IMPORT_BYTES,
+                fileName = fileName
+            ).use { stream ->
                 PDDocument.load(stream).use { document ->
-                    val stripper = PDFTextStripper()
-                    stripper.getText(document)
+                    if (document.numberOfPages > ImportStreamLimits.MAX_PDF_PAGES) {
+                        throw ImportStreamLimits.ImportLimitExceededException(
+                            "\"$fileName\" exceeds maximum page limit (${ImportStreamLimits.MAX_PDF_PAGES} pages)"
+                        )
+                    }
+                    val stripper = PDFTextStripper().apply {
+                        startPage = 1
+                        endPage = ImportStreamLimits.MAX_PDF_PAGES
+                    }
+                    stripper.getText(document).take(ImportStreamLimits.MAX_TEXT_IMPORT_CHARS)
                 }
             }
 

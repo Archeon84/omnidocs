@@ -4,10 +4,13 @@ import android.content.Context
 import android.util.Log
 import androidx.room.withTransaction
 import com.omnidocs.app.ai.BackgroundInferenceDispatcher
+import com.omnidocs.app.data.local.ActionItemDao
+import com.omnidocs.app.data.local.ClaimDao
 import com.omnidocs.app.data.local.ContentBlockDao
 import com.omnidocs.app.data.local.EmbeddingDao
 import com.omnidocs.app.data.local.FlashcardDao
 import com.omnidocs.app.data.local.NoteDao
+import com.omnidocs.app.data.local.NoteLinkDao
 import com.omnidocs.app.data.local.NotesDatabase
 import com.omnidocs.app.data.local.RecordingDao
 import com.omnidocs.app.data.local.SourceDocumentDao
@@ -16,6 +19,7 @@ import com.omnidocs.app.data.local.entity.NoteEntity
 import com.omnidocs.app.domain.model.Note
 import com.omnidocs.app.search.EmbeddingService
 import com.omnidocs.app.util.MarkdownCodec
+import com.omnidocs.app.voice.AudioPlaybackController
 import com.omnidocs.app.voice.RecordingStorage
 import com.omnidocs.app.widget.OmniDocsWidgetManager
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -40,7 +44,10 @@ class NotesRepository @Inject constructor(
     private val embeddingService: EmbeddingService,
     private val embeddingDao: EmbeddingDao,
     private val inferenceDispatcher: BackgroundInferenceDispatcher,
-    private val flashcardDao: FlashcardDao
+    private val flashcardDao: FlashcardDao,
+    private val actionItemDao: ActionItemDao? = null,
+    private val claimDao: ClaimDao? = null,
+    private val noteLinkDao: NoteLinkDao? = null
 ) {
     fun getAllNotes(): Flow<List<Note>> {
         return noteDao.getAllNotes().map { entities ->
@@ -180,27 +187,38 @@ class NotesRepository @Inject constructor(
         // only for pure writes, never across N read queries.
         val recordings = recordingDao.getRecordingsByNoteIds(ids)
         val keysToDelete = recordings.map { it.storageKey }
-        // Note + its recordings soft-delete atomically; the audio file cleanup is
-        // deferred until after the transaction so disk I/O doesn't hold the DB lock.
+        val blockIds = try {
+            ids.chunked(500).flatMap { chunk ->
+                contentBlockDao.getBlocksForNoteIds(chunk).map { it.id }
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+        // Note + its recordings and dependent local knowledge soft-delete/purge atomically;
+        // disk I/O is deferred until after the transaction so it doesn't hold the DB lock.
         notesDatabase.withTransaction {
             for (id in ids) {
                 noteDao.deleteNoteById(id, now)
+                contentBlockDao.deleteBlocksForNote(id)
+                actionItemDao?.deleteActionItemsByNoteId(id)
+                claimDao?.deleteClaimsByNoteId(id)
+                noteLinkDao?.deleteAllLinksForNote(id)
+                flashcardDao.deleteFlashcardsByNoteId(id)
             }
             recordingDao.softDeleteRecordingsByNoteIds(ids, now)
         }
-        keysToDelete.forEach { recordingStorage.deleteRecording(it) }
-        // Clean up orphaned embeddings so they don't suppress lazy reindex
-        try {
-            embeddingDao.deleteEmbeddingsBySourceIds(ids)
-        } catch (e: Exception) {
-            Log.e("NotesRepository", "Failed to clean up embeddings for deleted notes", e)
+        keysToDelete.forEach { key ->
+            recordingStorage.deleteRecording(key)
+            AudioPlaybackController.purgeCachedAudioForKey(context, key)
         }
+        // Clean up orphaned note & content-block embeddings so they don't linger or suppress reindex
         try {
-            for (id in ids) {
-                flashcardDao.deleteFlashcardsByNoteId(id)
+            val allSourceIds = (ids + blockIds).distinct()
+            for (chunk in allSourceIds.chunked(500)) {
+                embeddingDao.deleteEmbeddingsBySourceIds(chunk)
             }
         } catch (e: Exception) {
-            Log.e("NotesRepository", "Failed to clean up flashcards for deleted notes", e)
+            Log.e("NotesRepository", "Failed to clean up embeddings for deleted notes", e)
         }
         OmniDocsWidgetManager.notifyDataChanged(context)
     }

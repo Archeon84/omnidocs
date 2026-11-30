@@ -9,19 +9,50 @@ interface ActionItemDao {
     @Query("SELECT * FROM action_items WHERE noteId = :noteId ORDER BY CASE WHEN dueAt IS NULL THEN 1 ELSE 0 END, dueAt ASC")
     fun getActionItemsByNoteId(noteId: String): Flow<List<ActionItemEntity>>
 
-    @Query("SELECT * FROM action_items WHERE status != 'completed' AND status != 'cancelled' ORDER BY CASE WHEN dueAt IS NULL THEN 1 ELSE 0 END, dueAt ASC")
+    @Query(
+        """
+        SELECT * FROM action_items
+        WHERE status != 'completed' AND status != 'cancelled'
+          AND (noteId = '' OR noteId IN (SELECT id FROM notes WHERE isDeleted = 0))
+        ORDER BY CASE WHEN dueAt IS NULL THEN 1 ELSE 0 END, dueAt ASC
+        """
+    )
     fun getActiveActionItems(): Flow<List<ActionItemEntity>>
 
-    @Query("SELECT * FROM action_items ORDER BY CASE WHEN dueAt IS NULL THEN 1 ELSE 0 END, dueAt ASC")
+    @Query(
+        """
+        SELECT * FROM action_items
+        WHERE (noteId = '' OR noteId IN (SELECT id FROM notes WHERE isDeleted = 0))
+        ORDER BY CASE WHEN dueAt IS NULL THEN 1 ELSE 0 END, dueAt ASC
+        """
+    )
     fun getAllActionItems(): Flow<List<ActionItemEntity>>
 
-    @Query("SELECT COUNT(*) FROM action_items WHERE status != 'completed' AND status != 'cancelled'")
+    @Query(
+        """
+        SELECT COUNT(*) FROM action_items
+        WHERE status != 'completed' AND status != 'cancelled'
+          AND (noteId = '' OR noteId IN (SELECT id FROM notes WHERE isDeleted = 0))
+        """
+    )
     fun getActiveCount(): Flow<Int>
 
-    @Query("SELECT COUNT(*) FROM action_items WHERE status = 'completed'")
+    @Query(
+        """
+        SELECT COUNT(*) FROM action_items
+        WHERE status = 'completed'
+          AND (noteId = '' OR noteId IN (SELECT id FROM notes WHERE isDeleted = 0))
+        """
+    )
     fun getCompletedCount(): Flow<Int>
 
-    @Query("SELECT COUNT(*) FROM action_items WHERE status != 'completed' AND status != 'cancelled' AND dueAt < :now")
+    @Query(
+        """
+        SELECT COUNT(*) FROM action_items
+        WHERE status != 'completed' AND status != 'cancelled' AND dueAt < :now
+          AND (noteId = '' OR noteId IN (SELECT id FROM notes WHERE isDeleted = 0))
+        """
+    )
     fun getOverdueCount(now: Long = System.currentTimeMillis()): Flow<Int>
 
     @Query("SELECT * FROM action_items WHERE id = :id")

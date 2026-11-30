@@ -12,7 +12,7 @@
 
     <application
         android:name=".NotesApplication"
-        android:allowBackup="true"
+        android:allowBackup="false"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="@xml/backup_rules"
         android:icon="@mipmap/ic_launcher"
@@ -70,6 +70,9 @@
                 <data
                     android:scheme="omnidocs"
                     android:host="quick_action" />
+                <data
+                    android:scheme="omnidocs"
+                    android:host="note" />
             </intent-filter>
         </activity>
 
@@ -89,8 +92,8 @@
         <!-- Widget Dynamic Collection Service -->
         <service
             android:name=".widget.OmniDocsWidgetService"
-            android:permission="android:permission.BIND_REMOTEVIEWS"
-            android:exported="false" />
+            android:permission="android.permission.BIND_REMOTEVIEWS"
+            android:exported="true" />
 
         <!-- Notification Task Action Receiver -->
         <receiver

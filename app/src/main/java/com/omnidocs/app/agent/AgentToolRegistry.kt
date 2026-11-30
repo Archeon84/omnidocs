@@ -340,4 +340,24 @@ class AgentToolRegistry @Inject constructor(
     fun getTool(name: String): AgentTool? = tools[name]
 
     fun getAllTools(): List<AgentTool> = tools.values.toList()
+
+    /**
+     * Dispatch entrypoint enforcing [AgentTool.requiresUserApproval] before mutating workspace state.
+     */
+    suspend fun executeTool(
+        name: String,
+        inputJson: String,
+        context: AgentContext
+    ): ToolExecutionResult {
+        val tool = getTool(name)
+            ?: return ToolExecutionResult.Failure("Unknown agent tool: $name")
+        if (tool.requiresUserApproval && !context.hasUserApproval) {
+            return ToolExecutionResult.ApprovalRequired(
+                toolName = tool.name,
+                confirmationMessage = "Tool '${tool.name}' requires explicit user confirmation before modifying data.",
+                payloadJson = inputJson
+            )
+        }
+        return tool.execute(inputJson, context)
+    }
 }

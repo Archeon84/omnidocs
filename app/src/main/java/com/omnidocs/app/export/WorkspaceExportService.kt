@@ -55,7 +55,9 @@ class WorkspaceExportService @Inject constructor(
      */
     suspend fun buildWorkspaceZip(zipFile: File): Long = withContext(Dispatchers.IO) {
         val notes = noteDao.getAllNotes().first()
+        val liveNoteIds = notes.map { it.id }.toSet()
         val allActionItems = actionItemDao.getAllActionItems().first()
+            .filter { it.noteId.isBlank() || it.noteId in liveNoteIds }
         val allClaims = mutableListOf<ClaimEntity>()
         for (note in notes) {
             val noteClaims = try {
@@ -93,7 +95,11 @@ class WorkspaceExportService @Inject constructor(
                 val safeHtmlTitle = uniqueName(base, usedHtmlNames)
                 val mdContent = buildMarkdownWithFrontmatter(note)
                 writeZipEntry(zos, "notes/$safeTitle.md", mdContent)
-                writeZipEntry(zos, "notes/html/$safeHtmlTitle.html", note.content)
+                writeZipEntry(
+                    zos,
+                    "notes/html/$safeHtmlTitle.html",
+                    com.omnidocs.app.util.HtmlSanitizer.sanitize(note.content)
+                )
             }
 
             // 3. Calendar (.ics)
@@ -225,13 +231,13 @@ class WorkspaceExportService @Inject constructor(
         zos.closeEntry()
     }
 
-    private fun buildMarkdownWithFrontmatter(note: NoteEntity): String {
+    internal fun buildMarkdownWithFrontmatter(note: NoteEntity): String {
         return buildString {
             appendLine("---")
-            appendLine("id: \"${note.id}\"")
+            appendLine("id: \"${escapeYaml(note.id)}\"")
             appendLine("title: \"${escapeYaml(note.title)}\"")
             appendLine("tags: ${note.tags}")
-            appendLine("language: \"${note.language}\"")
+            appendLine("language: \"${escapeYaml(note.language)}\"")
             appendLine("createdAt: ${note.createdAt}")
             appendLine("updatedAt: ${note.updatedAt}")
             appendLine("---")
@@ -254,7 +260,11 @@ class WorkspaceExportService @Inject constructor(
         return "${base}_$counter"
     }
 
-    private fun escapeYaml(text: String): String {
-        return text.replace("\"", "\\\"")
+    internal fun escapeYaml(text: String): String {
+        return text
+            .replace("\\", "\\\\")
+            .replace("\"", "\\\"")
+            .replace("\r", "\\r")
+            .replace("\n", "\\n")
     }
 }

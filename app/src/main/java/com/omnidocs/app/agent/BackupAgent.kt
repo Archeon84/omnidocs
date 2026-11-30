@@ -128,7 +128,7 @@ class BackupAgent @Inject constructor(
                 ZipInputStream(stream).use { zis ->
                     var entry = zis.nextEntry
                     while (entry != null) {
-                        if (entry.name == "metadata.json") hasMetadata = true
+                        if (entry.name == "manifest.json" || entry.name == "metadata.json") hasMetadata = true
                         if (entry.name == "notes.json") hasNotes = true
                         zis.closeEntry()
                         entry = zis.nextEntry

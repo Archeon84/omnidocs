@@ -8,6 +8,10 @@ import javax.inject.Singleton
 
 private const val TAG = "LongDocSynthesizer"
 
+fun interface LlmTextGenerator {
+    suspend fun generate(prompt: String, maxTokens: Int): String?
+}
+
 /**
  * Hierarchical Map-Reduce synthesizer for long documents (5,000+ words).
  *
@@ -16,12 +20,26 @@ private const val TAG = "LongDocSynthesizer"
  * running local extractions/summaries, and reducing them into a cohesive result.
  */
 @Singleton
-class LongDocumentSynthesizer @Inject constructor(
-    private val liteRtLmService: LiteRtLmService,
+class LongDocumentSynthesizer(
+    private val llmTextGenerator: LlmTextGenerator,
     private val noteBlockAdapter: NoteBlockAdapter,
     private val modelPreferences: ModelPreferences,
     private val modelDownloadManager: ModelDownloadManager
 ) {
+    @Inject
+    constructor(
+        liteRtLmService: LiteRtLmService,
+        noteBlockAdapter: NoteBlockAdapter,
+        modelPreferences: ModelPreferences,
+        modelDownloadManager: ModelDownloadManager
+    ) : this(
+        llmTextGenerator = LlmTextGenerator { prompt, maxTokens ->
+            liteRtLmService.generate(prompt, maxTokens = maxTokens)
+        },
+        noteBlockAdapter = noteBlockAdapter,
+        modelPreferences = modelPreferences,
+        modelDownloadManager = modelDownloadManager
+    )
 
     companion object {
         /** Threshold in estimated words where Map-Reduce triggers. */
@@ -54,7 +72,7 @@ class LongDocumentSynthesizer @Inject constructor(
                 model = model
             )
             onProgress?.invoke(0.5f)
-            val result = liteRtLmService.generate(fullPrompt, maxTokens = 600)
+            val result = llmTextGenerator.generate(fullPrompt, 600)
             onProgress?.invoke(1.0f)
             return@withContext result
         }
@@ -100,7 +118,7 @@ class LongDocumentSynthesizer @Inject constructor(
                 model = model
             )
 
-            val sectionSummary = liteRtLmService.generate(mapPrompt, maxTokens = 350)
+            val sectionSummary = llmTextGenerator.generate(mapPrompt, 350)
             if (!sectionSummary.isNullOrBlank()) {
                 intermediateSummaries.add(sectionSummary.trim())
             }
@@ -134,7 +152,7 @@ Structure:
         )
 
         onProgress?.invoke(0.95f)
-        val finalSummary = liteRtLmService.generate(reducePrompt, maxTokens = 800)
+        val finalSummary = llmTextGenerator.generate(reducePrompt, 800)
         onProgress?.invoke(1.0f)
         finalSummary
     }
@@ -178,7 +196,7 @@ Structure:
                 userPrompt = batchText,
                 model = model
             )
-            val res = liteRtLmService.generate(prompt, maxTokens = 250)
+            val res = llmTextGenerator.generate(prompt, 250)
             if (!res.isNullOrBlank() && !res.contains("NONE", ignoreCase = true)) {
                 extractedTasks.add(res.trim())
             }
@@ -193,6 +211,6 @@ Structure:
             userPrompt = extractedTasks.joinToString("\n"),
             model = model
         )
-        liteRtLmService.generate(consolidatePrompt, maxTokens = 500)
+        llmTextGenerator.generate(consolidatePrompt, 500)
     }
 }

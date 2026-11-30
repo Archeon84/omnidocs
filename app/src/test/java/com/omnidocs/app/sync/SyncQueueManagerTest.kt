@@ -236,4 +236,52 @@ class SyncQueueManagerTest {
         assertEquals(8000L, SyncQueueManager.computeBackoffDelayMs(4))
         assertEquals(60000L, SyncQueueManager.computeBackoffDelayMs(10, maxDelayMs = 60000L))
     }
+
+    @Test
+    fun testSyncNow_purgeOldTombstonesCleansDependentTables() = runBlocking {
+        val embeddingDao = mock(com.omnidocs.app.data.local.EmbeddingDao::class.java)
+        val contentBlockDao = mock(com.omnidocs.app.data.local.ContentBlockDao::class.java)
+        val actionItemDao = mock(com.omnidocs.app.data.local.ActionItemDao::class.java)
+        val claimDao = mock(com.omnidocs.app.data.local.ClaimDao::class.java)
+        val noteLinkDao = mock(com.omnidocs.app.data.local.NoteLinkDao::class.java)
+
+        val manager = SyncQueueManager(
+            noteDao = noteDao,
+            conflictResolver = conflictResolver,
+            embeddingDao = embeddingDao,
+            contentBlockDao = contentBlockDao,
+            actionItemDao = actionItemDao,
+            claimDao = claimDao,
+            noteLinkDao = noteLinkDao
+        )
+
+        `when`(noteDao.getUnsyncedNotesIncludingDeleted()).thenReturn(emptyList())
+        `when`(noteDao.getPurgeableNoteIds(anyLong())).thenReturn(listOf("old_note_1"))
+        `when`(contentBlockDao.getBlocksForNoteIds(listOf("old_note_1"))).thenReturn(
+            listOf(
+                com.omnidocs.app.data.local.entity.ContentBlockEntity(
+                    id = "blk_1",
+                    noteId = "old_note_1",
+                    blockIndex = 0,
+                    blockType = "paragraph",
+                    content = "old",
+                    createdAt = 1L
+                )
+            )
+        )
+
+        val peer = object : SyncPeer {
+            override suspend fun pushNotes(notes: List<NoteEntity>) = Result.success(emptyList<String>())
+            override suspend fun fetchRemoteChanges(sinceTimestamp: Long) = Result.success(emptyList<NoteEntity>())
+        }
+
+        manager.syncNow(peer)
+
+        verify(embeddingDao).deleteEmbeddingsBySourceIds(listOf("old_note_1", "blk_1"))
+        verify(contentBlockDao).deleteBlocksForNote("old_note_1")
+        verify(actionItemDao).deleteActionItemsByNoteId("old_note_1")
+        verify(claimDao).deleteClaimsByNoteId("old_note_1")
+        verify(noteLinkDao).deleteAllLinksForNote("old_note_1")
+        verify(noteDao).purgeDeletedNotesOlderThan(anyLong())
+    }
 }

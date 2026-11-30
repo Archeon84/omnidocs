@@ -65,26 +65,32 @@ jobs:
           if [ -n "${{ secrets.KEYSTORE_BASE64 }}" ]; then
             echo "Decoding release keystore from GitHub Secrets..."
             echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > release.keystore
-            echo "KEYSTORE_PATH=$GITHUB_WORKSPACE/release.keystore" >> "$GITHUB_ENV"
-            echo "KEYSTORE_PASSWORD=${{ secrets.KEYSTORE_PASSWORD }}" >> "$GITHUB_ENV"
-            echo "KEY_ALIAS=${{ secrets.KEY_ALIAS }}" >> "$GITHUB_ENV"
-            echo "KEY_PASSWORD=${{ secrets.KEY_PASSWORD }}" >> "$GITHUB_ENV"
             echo "has_keystore=true" >> "$GITHUB_OUTPUT"
           else
-            echo "No production keystore secret configured; building default artifacts."
+            echo "No production keystore secret configured; building unsigned release artifacts."
             echo "has_keystore=false" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Build Release Binaries (APK & AAB)
+        env:
+          KEYSTORE_PATH: ${{ steps.setup-keystore.outputs.has_keystore == 'true' && format('{0}/release.keystore', github.workspace) || '' }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           ./gradlew assembleDebug assembleRelease bundleRelease --no-daemon --stacktrace
 
       - name: Prepare & Sign Release Artifacts
         id: prepare-artifacts
+        env:
+          INPUT_TAG_NAME: ${{ inputs.tag_name }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          TAG="${{ github.ref_name }}"
-          if [ -n "${{ inputs.tag_name }}" ]; then
-            TAG="${{ inputs.tag_name }}"
+          TAG="${GITHUB_REF_NAME}"
+          if [ -n "$INPUT_TAG_NAME" ]; then
+            TAG="$INPUT_TAG_NAME"
           fi
           if [ -z "$TAG" ] || [ "$TAG" = "main" ]; then
             TAG="v1.0.0-snapshot"
@@ -112,28 +118,19 @@ jobs:
           if [ -f "$RELEASE_APK" ]; then
             # Built and signed by Gradle signingConfigs
             cp "$RELEASE_APK" "release-artifacts/omnidocs-${TAG}-release.apk"
-          elif [ -f "$UNSIGNED_APK" ] && [ -n "${{ secrets.KEYSTORE_BASE64 }}" ]; then
+          elif [ -f "$UNSIGNED_APK" ] && [ "${{ steps.setup-keystore.outputs.has_keystore }}" = "true" ]; then
             echo "Signing unsigned release APK with provided keystore..."
             $APKSIGNER sign \
               --ks release.keystore \
-              --ks-key-alias "${{ secrets.KEY_ALIAS }}" \
-              --ks-pass "pass:${{ secrets.KEYSTORE_PASSWORD }}" \
-              --key-pass "pass:${{ secrets.KEY_PASSWORD }}" \
+              --ks-key-alias "$KEY_ALIAS" \
+              --ks-pass "pass:$KEYSTORE_PASSWORD" \
+              --key-pass "pass:$KEY_PASSWORD" \
               --out "release-artifacts/omnidocs-${TAG}-release.apk" \
               "$UNSIGNED_APK"
           elif [ -f "$UNSIGNED_APK" ]; then
-            echo "Signing unsigned release APK with debug keystore for sideloading convenience..."
-            $APKSIGNER sign \
-              --ks ~/.android/debug.keystore \
-              --ks-key-alias androiddebugkey \
-              --ks-pass pass:android \
-              --key-pass pass:android \
-              --out "release-artifacts/omnidocs-${TAG}-release.apk" \
-              "$UNSIGNED_APK" || cp "$UNSIGNED_APK" "release-artifacts/omnidocs-${TAG}-release-unsigned.apk"
+            echo "No release keystore configured; leaving release APK unsigned rather than signing with debug keystore."
+            cp "$UNSIGNED_APK" "release-artifacts/omnidocs-${TAG}-release-unsigned.apk"
           fi
-
-          # Securely purge decoded keystore file
-          rm -f release.keystore
 
           # Archive R8 / ProGuard Mapping for Crash Deobfuscation
           if [ -f app/build/outputs/mapping/release/mapping.txt ]; then
@@ -145,6 +142,10 @@ jobs:
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
           cd ..
+
+      - name: Cleanup Keystore
+        if: always()
+        run: rm -f release.keystore
 
       - name: Upload Run Artifacts
         uses: actions/upload-artifact@v4

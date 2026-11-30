@@ -22,7 +22,7 @@ class MarkdownDocumentConverter : DocumentConverter {
         return try {
             val inputStream = context.contentResolver.openInputStream(uri)
                 ?: return ConversionOutcome.Failure("Couldn't open \"$fileName\"")
-            val markdown = inputStream.bufferedReader().use { it.readText() }
+            val markdown = ImportStreamLimits.readBoundedText(inputStream, fileName)
 
             if (markdown.isBlank()) return ConversionOutcome.Failure("No text content found in \"$fileName\"")
 

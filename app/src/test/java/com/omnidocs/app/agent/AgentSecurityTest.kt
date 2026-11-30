@@ -25,6 +25,8 @@ class AgentSecurityTest {
     private lateinit var policyGuard: PolicyGuard
     private lateinit var modelPreferences: ModelPreferences
     private lateinit var modelDownloadManager: ModelDownloadManager
+    private lateinit var notesRepository: NotesRepository
+    private lateinit var actionItemDao: ActionItemDao
     private lateinit var registry: AgentToolRegistry
 
     @Before
@@ -33,10 +35,10 @@ class AgentSecurityTest {
         modelDownloadManager = mock(ModelDownloadManager::class.java)
         policyGuard = DefaultPolicyGuard(modelPreferences, modelDownloadManager)
 
-        val notesRepository = mock(NotesRepository::class.java)
+        notesRepository = mock(NotesRepository::class.java)
         val recordingDao = mock(RecordingDao::class.java)
         val transcriptSegmentDao = mock(TranscriptSegmentDao::class.java)
-        val actionItemDao = mock(ActionItemDao::class.java)
+        actionItemDao = mock(ActionItemDao::class.java)
         val claimDao = mock(ClaimDao::class.java)
 
         registry = AgentToolRegistry(
@@ -106,6 +108,37 @@ class AgentSecurityTest {
     }
 
     @Test
+    fun testRemoteMediaUrls_strippedFromHtmlToPreventTrackingFetches() {
+        val htmlWithTrackers = """
+            <p>Read this note</p>
+            <img src="https://tracker.evil/pixel.png?id=1" alt="pixel">
+            <audio controls src="http://tracker.evil/beacon.mp3">
+                <source src="https://tracker.evil/beacon.ogg" type="audio/ogg">
+            </audio>
+            <a href="https://example.com/docs">Reference link</a>
+        """.trimIndent()
+
+        val sanitized = HtmlSanitizer.sanitize(htmlWithTrackers)
+
+        assertFalse("Remote https img src must be stripped", sanitized.contains("https://tracker.evil/pixel.png"))
+        assertFalse("Remote http audio src must be stripped", sanitized.contains("http://tracker.evil/beacon.mp3"))
+        assertFalse("Remote https source src must be stripped", sanitized.contains("https://tracker.evil/beacon.ogg"))
+        assertTrue("Note text must be preserved", sanitized.contains("Read this note"))
+        assertTrue("Anchor text must be preserved", sanitized.contains("Reference link"))
+    }
+
+    @Test
+    fun testWebViewResourceGuard_blocksRemoteAndCrossAppContentRequests() {
+        val selfAuthority = "com.omnidocs.app.fileprovider"
+        assertTrue(com.omnidocs.app.ui.screens.editor.shouldBlockWebViewResourceRequest("http", "evil.com", selfAuthority))
+        assertTrue(com.omnidocs.app.ui.screens.editor.shouldBlockWebViewResourceRequest("HTTPS", "evil.com", selfAuthority))
+        assertTrue(com.omnidocs.app.ui.screens.editor.shouldBlockWebViewResourceRequest("file", null, selfAuthority))
+        assertTrue(com.omnidocs.app.ui.screens.editor.shouldBlockWebViewResourceRequest("content", "com.other.app.provider", selfAuthority))
+        assertFalse(com.omnidocs.app.ui.screens.editor.shouldBlockWebViewResourceRequest("content", selfAuthority, selfAuthority))
+        assertFalse(com.omnidocs.app.ui.screens.editor.shouldBlockWebViewResourceRequest("data", null, selfAuthority))
+    }
+
+    @Test
     fun testUnauthorizedDeletion_requiresUserApprovalGate() = runBlocking {
         val tool = registry.getTool("request_delete_confirmation")
         assertNotNull(tool)
@@ -142,5 +175,63 @@ class AgentSecurityTest {
         )
 
         assertEquals(PolicyDecision.Allowed, decision)
+    }
+
+    @Test
+    fun testExecuteTool_enforcesApprovalGateForMutatingTools() = runBlocking {
+        val unapprovedContext = AgentContext(jobId = "job_1", hasUserApproval = false)
+
+        val draftTaskResult = registry.executeTool(
+            name = "create_draft_task",
+            inputJson = """{"noteId":"n1","title":"Sensitive Task"}""",
+            context = unapprovedContext
+        )
+        assertTrue(draftTaskResult is ToolExecutionResult.ApprovalRequired)
+
+        val updateNoteResult = registry.executeTool(
+            name = "update_note",
+            inputJson = """{"noteId":"n1","title":"Hijacked"}""",
+            context = unapprovedContext
+        )
+        assertTrue(updateNoteResult is ToolExecutionResult.ApprovalRequired)
+
+        verifyNoInteractions(actionItemDao)
+        verifyNoInteractions(notesRepository)
+
+        val approvedContext = AgentContext(jobId = "job_1", hasUserApproval = true)
+        val approvedResult = registry.executeTool(
+            name = "create_draft_task",
+            inputJson = """{"noteId":"n1","title":"Approved Task"}""",
+            context = approvedContext
+        )
+        assertTrue(approvedResult is ToolExecutionResult.Success)
+    }
+
+    @Test
+    fun testGraphWebViewGuard_blocksRemoteAndNonAssetRequests() {
+        assertFalse(
+            com.omnidocs.app.ui.screens.graph.shouldBlockGraphWebViewRequest(
+                "file:///android_asset/graph.html",
+                "file"
+            )
+        )
+        assertTrue(
+            com.omnidocs.app.ui.screens.graph.shouldBlockGraphWebViewRequest(
+                "https://evil.example/beacon",
+                "https"
+            )
+        )
+        assertTrue(
+            com.omnidocs.app.ui.screens.graph.shouldBlockGraphWebViewRequest(
+                "file:///data/data/com.omnidocs.app/shared_prefs/crypto_prefs.xml",
+                "file"
+            )
+        )
+        assertTrue(
+            com.omnidocs.app.ui.screens.graph.shouldBlockGraphWebViewRequest(
+                "content://com.other.provider/item",
+                "content"
+            )
+        )
     }
 }

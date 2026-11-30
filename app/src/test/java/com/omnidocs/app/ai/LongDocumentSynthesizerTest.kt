@@ -12,7 +12,7 @@ import org.mockito.Mockito.mock
 
 class LongDocumentSynthesizerTest {
 
-    private lateinit var liteRtLmService: LiteRtLmService
+    private lateinit var llmTextGenerator: LlmTextGenerator
     private lateinit var noteBlockAdapter: NoteBlockAdapter
     private lateinit var modelPreferences: ModelPreferences
     private lateinit var modelDownloadManager: ModelDownloadManager
@@ -20,7 +20,7 @@ class LongDocumentSynthesizerTest {
 
     @Before
     fun setUp() {
-        liteRtLmService = mock(LiteRtLmService::class.java)
+        llmTextGenerator = mock(LlmTextGenerator::class.java)
         noteBlockAdapter = NoteBlockAdapter()
         modelPreferences = mock(ModelPreferences::class.java)
         modelDownloadManager = mock(ModelDownloadManager::class.java)
@@ -42,7 +42,7 @@ class LongDocumentSynthesizerTest {
         )
 
         synthesizer = LongDocumentSynthesizer(
-            liteRtLmService = liteRtLmService,
+            llmTextGenerator = llmTextGenerator,
             noteBlockAdapter = noteBlockAdapter,
             modelPreferences = modelPreferences,
             modelDownloadManager = modelDownloadManager
@@ -52,7 +52,7 @@ class LongDocumentSynthesizerTest {
     @Test
     fun testSummarizeDocument_shortDocument_runsDirectSinglePass() = runTest {
         val shortDoc = "This is a brief project outline about on-device AI integration."
-        `when`(liteRtLmService.generate(anyString(), anyInt(), org.mockito.ArgumentMatchers.anyBoolean(), org.mockito.ArgumentMatchers.nullable(String::class.java)))
+        `when`(llmTextGenerator.generate(anyString(), anyInt()))
             .thenReturn("Direct summary of project outline.")
 
         val summary = synthesizer.summarizeDocument("Short Note", shortDoc)
@@ -77,7 +77,7 @@ class LongDocumentSynthesizerTest {
         assertTrue("Fixture must exceed 5,000 words (actual: $wordCount)", wordCount >= 5000)
 
         // Mock map-phase and reduce-phase generations
-        `when`(liteRtLmService.generate(anyString(), anyInt(), org.mockito.ArgumentMatchers.anyBoolean(), org.mockito.ArgumentMatchers.nullable(String::class.java)))
+        `when`(llmTextGenerator.generate(anyString(), anyInt()))
             .thenReturn("Extracted key discussion and metrics for section.")
 
         var progressCalls = 0

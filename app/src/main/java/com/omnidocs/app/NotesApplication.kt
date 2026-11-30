@@ -35,6 +35,19 @@ class NotesApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        // Execute startup security and integrity verification
+        val isReleaseBuild = (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0
+        val integrityResult = com.omnidocs.app.security.AppIntegrityGuard.checkIntegrity(
+            context = this,
+            isReleaseBuild = isReleaseBuild
+        )
+        if (!integrityResult.isValid) {
+            Log.e("NotesApplication", "Integrity violation: ${integrityResult.violation.description}")
+            if (isReleaseBuild) {
+                return
+            }
+        }
+
         com.omnidocs.app.notification.OmniNotificationManager.createNotificationChannels(this)
         workManagerCoordinator.schedulePeriodicDailyHealthScan()
         workManagerCoordinator.schedulePeriodicReminders()

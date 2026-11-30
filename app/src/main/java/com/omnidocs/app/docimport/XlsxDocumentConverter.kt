@@ -29,9 +29,14 @@ class XlsxDocumentConverter : DocumentConverter {
             val htmlBuilder = StringBuilder()
             val plainBuilder = StringBuilder()
 
-            inputStream.use { stream ->
+            ImportStreamLimits.openBoundedStream(
+                inputStream = inputStream,
+                maxBytes = ImportStreamLimits.MAX_BINARY_IMPORT_BYTES,
+                fileName = fileName
+            ).use { stream ->
                 XSSFWorkbook(stream).use { workbook ->
-                    for (sheetIdx in 0 until workbook.numberOfSheets) {
+                    val sheetLimit = workbook.numberOfSheets.coerceAtMost(ImportStreamLimits.MAX_XLSX_SHEETS)
+                    for (sheetIdx in 0 until sheetLimit) {
                         val sheet = workbook.getSheetAt(sheetIdx)
                         val sheetName = sheet.sheetName
 

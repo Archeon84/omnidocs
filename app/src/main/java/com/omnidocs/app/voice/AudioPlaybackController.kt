@@ -46,6 +46,7 @@ class AudioPlaybackController @Inject constructor(
     private val recordingStorage: RecordingStorage
 ) {
     private var player: MediaPlayer? = null
+    private var activeTempWavFile: File? = null
     private var tickerJob: Job? = null
     private var playbackSpeed = 1f
 
@@ -96,6 +97,7 @@ class AudioPlaybackController @Inject constructor(
             applySpeedLocked(mp, playbackSpeed)
             mp.start()
             player = mp
+            activeTempWavFile = wavFile
             _currentPlayingKey.value = storageKey
             _isPaused.value = false
             try {
@@ -250,19 +252,23 @@ class AudioPlaybackController @Inject constructor(
             Log.w(TAG, "Error releasing player", e)
         }
         player = null
+        try {
+            activeTempWavFile?.delete()
+        } catch (_: Exception) {
+        }
+        activeTempWavFile = null
     }
 
     /**
      * Read the raw PCM file, prepend a 44-byte RIFF/WAVE header, and stream the
-     * result to a cache file MediaPlayer can consume without allocating the full
-     * audio buffer on the heap.
+     * result to a temporary cache file MediaPlayer can consume without allocating
+     * the full audio buffer on the heap.
      */
     private fun wrapInWav(pcmFile: File, storageKey: String): File? {
         val pcmLength = pcmFile.length()
         if (pcmLength == 0L || pcmLength > Int.MAX_VALUE - 44) return null
 
-        val safeName = storageKey.substringBeforeLast('.', storageKey).replace(Regex("[^a-zA-Z0-9_-]"), "") + ".wav"
-        val wavFile = File(context.cacheDir, safeName)
+        val wavFile = wavCacheFileForKey(context, storageKey).also { it.parentFile?.mkdirs() }
 
         val dataSize = pcmLength.toInt()
         val byteRate = SAMPLE_RATE * CHANNELS * (BITS_PER_SAMPLE / 8)
@@ -293,7 +299,50 @@ class AudioPlaybackController @Inject constructor(
             wavFile
         } catch (e: Exception) {
             Log.e(TAG, "wrapInWav streaming copy failed", e)
+            wavFile.delete()
             null
+        }
+    }
+
+    companion object {
+        private const val WAV_CACHE_DIR = "wav_playback"
+
+        private fun safeWavBaseName(storageKey: String): String {
+            val cleaned = storageKey.substringBeforeLast('.', storageKey)
+                .replace(Regex("[^a-zA-Z0-9_-]"), "")
+            return if (cleaned.isNotEmpty()) "${cleaned}_${storageKey.hashCode().toUInt()}" else "rec_${storageKey.hashCode().toUInt()}"
+        }
+
+        internal fun wavCacheFileForKey(context: Context, storageKey: String): File {
+            val dir = File(context.cacheDir, WAV_CACHE_DIR)
+            return File(dir, "${safeWavBaseName(storageKey)}.wav")
+        }
+
+        /** Remove any cached temporary WAV playback file for [storageKey]. */
+        fun purgeCachedAudioForKey(context: Context, storageKey: String) {
+            try {
+                wavCacheFileForKey(context, storageKey).delete()
+                val legacyBase = storageKey.substringBeforeLast('.', storageKey)
+                    .replace(Regex("[^a-zA-Z0-9_-]"), "")
+                if (legacyBase.isNotEmpty()) {
+                    File(context.cacheDir, "$legacyBase.wav").delete()
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        /** Purge all temporary WAV playback cache files from cacheDir. */
+        fun purgeCachedAudio(context: Context) {
+            try {
+                val wavDir = File(context.cacheDir, WAV_CACHE_DIR)
+                if (wavDir.exists()) {
+                    wavDir.deleteRecursively()
+                }
+                context.cacheDir.listFiles { file ->
+                    file.isFile && file.extension.equals("wav", ignoreCase = true)
+                }?.forEach { it.delete() }
+            } catch (_: Exception) {
+            }
         }
     }
 }

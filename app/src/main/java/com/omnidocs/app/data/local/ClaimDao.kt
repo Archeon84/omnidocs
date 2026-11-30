@@ -9,10 +9,24 @@ interface ClaimDao {
     @Query("SELECT * FROM claims WHERE noteId = :noteId ORDER BY createdAt DESC")
     fun getClaimsByNoteId(noteId: String): Flow<List<ClaimEntity>>
 
-    @Query("SELECT * FROM claims WHERE claimType = :type ORDER BY createdAt DESC")
+    @Query(
+        """
+        SELECT * FROM claims
+        WHERE claimType = :type
+          AND noteId IN (SELECT id FROM notes WHERE isDeleted = 0)
+        ORDER BY createdAt DESC
+        """
+    )
     fun getClaimsByType(type: String): Flow<List<ClaimEntity>>
 
-    @Query("SELECT * FROM claims WHERE status = 'ai_suggested' ORDER BY confidence ASC")
+    @Query(
+        """
+        SELECT * FROM claims
+        WHERE status = 'ai_suggested'
+          AND noteId IN (SELECT id FROM notes WHERE isDeleted = 0)
+        ORDER BY confidence ASC
+        """
+    )
     fun getPendingClaims(): Flow<List<ClaimEntity>>
 
     @Query("SELECT * FROM claims WHERE id = :id")

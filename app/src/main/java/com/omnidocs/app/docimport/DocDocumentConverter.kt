@@ -17,11 +17,15 @@ class DocDocumentConverter : DocumentConverter {
         return try {
             val inputStream = context.contentResolver.openInputStream(uri)
                 ?: return ConversionOutcome.Failure("Couldn't open \"$fileName\"")
-            val doc = HWPFDocument(inputStream)
-
-            val text = doc.text?.toString()
-                ?: return ConversionOutcome.Failure("No text content found in \"$fileName\"")
-            doc.close()
+            val text = ImportStreamLimits.openBoundedStream(
+                inputStream = inputStream,
+                maxBytes = ImportStreamLimits.MAX_BINARY_IMPORT_BYTES,
+                fileName = fileName
+            ).use { stream ->
+                HWPFDocument(stream).use { doc ->
+                    doc.text?.toString()?.take(ImportStreamLimits.MAX_TEXT_IMPORT_CHARS)
+                }
+            } ?: return ConversionOutcome.Failure("No text content found in \"$fileName\"")
 
             if (text.isBlank()) return ConversionOutcome.Failure("No text content found in \"$fileName\"")
 

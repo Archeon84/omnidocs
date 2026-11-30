@@ -47,9 +47,13 @@ class TaskReminderWorker(
                 task.dueAt != null && task.dueAt <= now
             }
 
-            // Post notification for the most urgent due task
-            dueTasks.firstOrNull()?.let { task ->
-                val note = noteDao.getNoteById(task.noteId)
+            // Post notification for the most urgent due task whose parent note is still active
+            for (task in dueTasks) {
+                val note = if (task.noteId.isNotBlank()) {
+                    noteDao.getNoteById(task.noteId) ?: continue
+                } else {
+                    null
+                }
                 OmniNotificationManager.postTaskReminderNotification(
                     context = applicationContext,
                     taskId = task.id,
@@ -57,6 +61,7 @@ class TaskReminderWorker(
                     noteId = task.noteId,
                     noteTitle = note?.title
                 )
+                break
             }
 
             // 2. Check for due flashcards (spaced repetition review)

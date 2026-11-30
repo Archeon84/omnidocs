@@ -3,16 +3,32 @@ package com.omnidocs.app.voice
 import android.app.Notification
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.net.Uri
 import android.os.Build
 import android.os.IBinder
+import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import com.omnidocs.app.MainActivity
 import com.omnidocs.app.R
 import com.omnidocs.app.notification.OmniNotificationManager
+import dagger.hilt.EntryPoint
+import dagger.hilt.InstallIn
+import dagger.hilt.android.EntryPointAccessors
+import dagger.hilt.components.SingletonComponent
+
+@EntryPoint
+@InstallIn(SingletonComponent::class)
+interface VoiceRecordingEntryPoint {
+    fun voiceCaptureManager(): VoiceCaptureManager
+}
+
+private const val TAG = "VoiceRecordingService"
 
 /**
  * Foreground Service guaranteeing uninterrupted microphone audio capture
@@ -23,12 +39,62 @@ import com.omnidocs.app.notification.OmniNotificationManager
 class VoiceRecordingService : Service() {
 
     private var startTimeMs: Long = 0L
+    private var isReceiverRegistered = false
+
+    private val actionReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val action = intent?.action ?: return
+            when (action) {
+                ACTION_VOICE_STOP -> {
+                    try {
+                        val entryPoint = EntryPointAccessors.fromApplication(
+                            applicationContext,
+                            VoiceRecordingEntryPoint::class.java
+                        )
+                        entryPoint.voiceCaptureManager().stopListening()
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Failed to stop recording via EntryPoint", e)
+                    }
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                }
+                ACTION_VOICE_DISCARD -> {
+                    try {
+                        val entryPoint = EntryPointAccessors.fromApplication(
+                            applicationContext,
+                            VoiceRecordingEntryPoint::class.java
+                        )
+                        entryPoint.voiceCaptureManager().clearTranscript()
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Failed to discard recording via EntryPoint", e)
+                    }
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                }
+            }
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
         OmniNotificationManager.createNotificationChannels(this)
+        val filter = IntentFilter().apply {
+            addAction(ACTION_VOICE_STOP)
+            addAction(ACTION_VOICE_DISCARD)
+        }
+        try {
+            ContextCompat.registerReceiver(
+                this,
+                actionReceiver,
+                filter,
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            isReceiverRegistered = true
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to register actionReceiver", e)
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -106,6 +172,14 @@ class VoiceRecordingService : Service() {
     }
 
     override fun onDestroy() {
+        if (isReceiverRegistered) {
+            try {
+                unregisterReceiver(actionReceiver)
+                isReceiverRegistered = false
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to unregister actionReceiver", e)
+            }
+        }
         stopForeground(STOP_FOREGROUND_REMOVE)
         super.onDestroy()
     }

@@ -27,13 +27,13 @@ object OmniDocsWidgetManager {
 
             if (appWidgetIds.isEmpty()) return
 
-            // Refresh collection data
-            appWidgetManager.notifyAppWidgetViewDataChanged(appWidgetIds, R.id.widget_notes_list)
-
             // Re-render widget frames
             for (appWidgetId in appWidgetIds) {
                 OmniDocsQuickCaptureWidget.updateWidget(context, appWidgetManager, appWidgetId)
             }
+
+            // Refresh collection data
+            appWidgetManager.notifyAppWidgetViewDataChanged(appWidgetIds, R.id.widget_notes_list)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to refresh OmniDocs widgets", e)
         }

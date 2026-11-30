@@ -2,12 +2,31 @@ package com.omnidocs.app.data.remote
 
 import android.util.Log
 import com.omnidocs.app.data.local.entity.NoteEntity
+import com.omnidocs.app.security.IncomingUriValidator
 import org.json.JSONArray
 import org.json.JSONObject
+import java.security.SecureRandom
+import java.util.Base64
+import javax.crypto.Cipher
+import javax.crypto.SecretKeyFactory
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.PBEKeySpec
+import javax.crypto.spec.SecretKeySpec
 
 private const val TAG = "NoteCloudCodec"
 
+class CloudPassphraseRequiredException(message: String) : SecurityException(message)
+
 object NoteCloudCodec {
+
+    private const val ENVELOPE_VERSION = 2
+    private const val PBKDF2_ITERATIONS = 600_000
+    private const val MIN_PBKDF2_ITERATIONS = 10_000
+    private const val MAX_PBKDF2_ITERATIONS = 2_000_000
+    private const val KEY_LENGTH_BITS = 256
+    private const val SALT_BYTES = 16
+    private const val IV_BYTES = 12
+    private const val TAG_BITS = 128
 
     private const val KEY_ID = "id"
     private const val KEY_TITLE = "title"
@@ -74,7 +93,9 @@ object NoteCloudCodec {
                         language = o.optString(KEY_LANGUAGE, "en").ifBlank { "en" },
                         createdAt = o.optLong(KEY_CREATED_AT, 0L),
                         updatedAt = o.optLong(KEY_UPDATED_AT, 0L),
-                        imageUrl = o.optString(KEY_IMAGE_URL, "").ifBlank { null },
+                        imageUrl = IncomingUriValidator.sanitizeImportedImageUrl(
+                            o.optString(KEY_IMAGE_URL, "").ifBlank { null }
+                        ),
                         attachments = o.optString(KEY_ATTACHMENTS, "[]"),
                         isDeleted = o.optBoolean(KEY_IS_DELETED, false),
                         deletedAt = o.optLong(KEY_DELETED_AT, 0L).takeIf { it > 0L },
@@ -87,5 +108,83 @@ object NoteCloudCodec {
             }
         }
         return notes
+    }
+
+    fun isEncryptedEnvelope(payload: String): Boolean {
+        val trimmed = payload.trimStart()
+        if (!trimmed.startsWith("{")) return false
+        return try {
+            val obj = JSONObject(trimmed)
+            obj.optString("alg") == "AES-256-GCM" && obj.has("ct") && obj.has("salt") && obj.has("iv")
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun encryptEnvelope(plaintextJson: String, passphrase: String): String {
+        require(passphrase.isNotBlank()) { "Cloud sync passphrase must not be blank" }
+        val rng = SecureRandom()
+        val salt = ByteArray(SALT_BYTES).also { rng.nextBytes(it) }
+        val iv = ByteArray(IV_BYTES).also { rng.nextBytes(it) }
+
+        val keySpec = PBEKeySpec(passphrase.toCharArray(), salt, PBKDF2_ITERATIONS, KEY_LENGTH_BITS)
+        val factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+        val secretKey = SecretKeySpec(factory.generateSecret(keySpec).encoded, "AES")
+
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, secretKey, GCMParameterSpec(TAG_BITS, iv))
+        val ciphertext = cipher.doFinal(plaintextJson.toByteArray(Charsets.UTF_8))
+
+        val encoder = Base64.getEncoder()
+        return JSONObject().apply {
+            put("v", ENVELOPE_VERSION)
+            put("alg", "AES-256-GCM")
+            put("kdf", "PBKDF2-SHA256")
+            put("iter", PBKDF2_ITERATIONS)
+            put("salt", encoder.encodeToString(salt))
+            put("iv", encoder.encodeToString(iv))
+            put("ct", encoder.encodeToString(ciphertext))
+        }.toString()
+    }
+
+    /**
+     * Decrypts a v2 encrypted envelope payload back into raw JSON, or rejects unencrypted payloads
+     * when [requireEncrypted] is true (default whenever a passphrase is supplied) to prevent
+     * silent encryption-downgrade attacks.
+     */
+    fun decryptEnvelope(
+        payload: String,
+        passphrase: String?,
+        requireEncrypted: Boolean = !passphrase.isNullOrBlank()
+    ): String {
+        if (!isEncryptedEnvelope(payload)) {
+            if (requireEncrypted) {
+                throw CloudPassphraseRequiredException(
+                    "Unencrypted cloud backup rejected when sync encryption is enabled"
+                )
+            }
+            return payload
+        }
+        if (passphrase.isNullOrBlank()) {
+            throw CloudPassphraseRequiredException("Encrypted cloud backup requires your sync passphrase")
+        }
+        val obj = JSONObject(payload.trim())
+        val iter = obj.optInt("iter", PBKDF2_ITERATIONS)
+        if (iter < MIN_PBKDF2_ITERATIONS || iter > MAX_PBKDF2_ITERATIONS) {
+            throw SecurityException("PBKDF2 iteration count out of allowed range: $iter")
+        }
+        val decoder = Base64.getDecoder()
+        val salt = decoder.decode(obj.getString("salt"))
+        val iv = decoder.decode(obj.getString("iv"))
+        val ciphertext = decoder.decode(obj.getString("ct"))
+
+        val keySpec = PBEKeySpec(passphrase.toCharArray(), salt, iter, KEY_LENGTH_BITS)
+        val factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+        val secretKey = SecretKeySpec(factory.generateSecret(keySpec).encoded, "AES")
+
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, secretKey, GCMParameterSpec(TAG_BITS, iv))
+        val plaintext = cipher.doFinal(ciphertext)
+        return String(plaintext, Charsets.UTF_8)
     }
 }

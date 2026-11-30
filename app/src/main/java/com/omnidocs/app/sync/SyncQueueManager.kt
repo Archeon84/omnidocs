@@ -1,7 +1,11 @@
 package com.omnidocs.app.sync
 
+import com.omnidocs.app.data.local.ActionItemDao
+import com.omnidocs.app.data.local.ClaimDao
+import com.omnidocs.app.data.local.ContentBlockDao
 import com.omnidocs.app.data.local.EmbeddingDao
 import com.omnidocs.app.data.local.NoteDao
+import com.omnidocs.app.data.local.NoteLinkDao
 import com.omnidocs.app.data.local.entity.NoteEntity
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -40,7 +44,11 @@ interface SyncPeer {
 class SyncQueueManager @Inject constructor(
     private val noteDao: NoteDao,
     private val conflictResolver: NoteConflictResolver,
-    private val embeddingDao: EmbeddingDao? = null
+    private val embeddingDao: EmbeddingDao? = null,
+    private val contentBlockDao: ContentBlockDao? = null,
+    private val actionItemDao: ActionItemDao? = null,
+    private val claimDao: ClaimDao? = null,
+    private val noteLinkDao: NoteLinkDao? = null
 ) {
 
     private val _syncStatus = MutableStateFlow(SyncStatus.IDLE)
@@ -229,15 +237,27 @@ class SyncQueueManager @Inject constructor(
 
     private suspend fun purgeOldTombstones() {
         val cutoff = System.currentTimeMillis() - TOMBSTONE_RETENTION_MS
-        // Clean embeddings first: the hard delete below would orphan them,
-        // inflating vector scans and suppressing the lazy-reindex trigger.
+        // Clean embeddings and dependent note records first so hard-deleting old tombstones
+        // cannot orphan action items, claims, content blocks, links, or vector rows.
         try {
             val purgeIds = noteDao.getPurgeableNoteIds(cutoff)
             if (purgeIds.isNotEmpty()) {
-                embeddingDao?.deleteEmbeddingsBySourceIds(purgeIds)
+                val blockIds = purgeIds.chunked(500).flatMap { chunk ->
+                    contentBlockDao?.getBlocksForNoteIds(chunk)?.map { it.id }.orEmpty()
+                }
+                val allEmbeddingSourceIds = (purgeIds + blockIds).distinct()
+                for (chunk in allEmbeddingSourceIds.chunked(500)) {
+                    embeddingDao?.deleteEmbeddingsBySourceIds(chunk)
+                }
+                for (id in purgeIds) {
+                    contentBlockDao?.deleteBlocksForNote(id)
+                    actionItemDao?.deleteActionItemsByNoteId(id)
+                    claimDao?.deleteClaimsByNoteId(id)
+                    noteLinkDao?.deleteAllLinksForNote(id)
+                }
             }
         } catch (e: Exception) {
-            Log.w(TAG, "Purge embedding cleanup failed", e)
+            Log.w(TAG, "Purge dependent cleanup failed", e)
         }
         noteDao.purgeDeletedNotesOlderThan(cutoff)
     }

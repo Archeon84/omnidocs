@@ -139,10 +139,10 @@ fun GraphScreen(
 
     // Reactively update search, tag filter, and degree centrality in WebView canvas
     LaunchedEffect(searchQuery, selectedTagFilter, degreeFilter, webView) {
-        val q = searchQuery.replace("'", "\\'")
-        val t = (selectedTagFilter ?: "").replace("'", "\\'")
+        val q = JSONObject.quote(searchQuery)
+        val t = JSONObject.quote(selectedTagFilter ?: "")
         val deg = degreeFilter.minDegree
-        webView?.evaluateJavascript("filterGraph('$q', '$t', $deg)", null)
+        webView?.evaluateJavascript("filterGraph($q, $t, $deg)", null)
     }
 
     Scaffold(
@@ -310,18 +310,44 @@ fun GraphScreen(
                                         webView = this
                                         settings.javaScriptEnabled = true
                                         settings.domStorageEnabled = true
+                                        settings.allowFileAccess = false
+                                        settings.allowContentAccess = false
 
                                         addJavascriptInterface(object {
                                             @JavascriptInterface
                                             fun onNodeTapped(noteId: String) {
                                                 viewModel.selectNodeForPreview(noteId)
                                                 post {
-                                                    evaluateJavascript("selectNode('$noteId')", null)
+                                                    val escapedId = JSONObject.quote(noteId)
+                                                    evaluateJavascript("selectNode($escapedId)", null)
                                                 }
                                             }
                                         }, "Android")
 
                                         webViewClient = object : WebViewClient() {
+                                            override fun shouldOverrideUrlLoading(
+                                                view: WebView?,
+                                                request: android.webkit.WebResourceRequest?
+                                            ): Boolean = true
+
+                                            override fun shouldInterceptRequest(
+                                                view: WebView?,
+                                                request: android.webkit.WebResourceRequest?
+                                            ): android.webkit.WebResourceResponse? {
+                                                val uri = request?.url
+                                                if (shouldBlockGraphWebViewRequest(uri?.toString(), uri?.scheme)) {
+                                                    return android.webkit.WebResourceResponse(
+                                                        "text/plain",
+                                                        "UTF-8",
+                                                        403,
+                                                        "Forbidden",
+                                                        emptyMap(),
+                                                        java.io.ByteArrayInputStream(ByteArray(0))
+                                                    )
+                                                }
+                                                return super.shouldInterceptRequest(view, request)
+                                            }
+
                                             override fun onPageFinished(view: WebView?, url: String?) {
                                                 super.onPageFinished(view, url)
                                                 pendingGraphData?.let { pushGraphDataToWebView(it) }
@@ -719,7 +745,8 @@ fun GraphScreen(
                     IconButton(onClick = {
                         val noteId = note.id
                         viewModel.selectNodeForPreview(null)
-                        webView?.evaluateJavascript("selectNode('$noteId')", null)
+                        val escapedId = JSONObject.quote(noteId)
+                        webView?.evaluateJavascript("selectNode($escapedId)", null)
                     }) {
                         Icon(Icons.Default.CenterFocusStrong, contentDescription = "Focus", tint = MaterialTheme.colorScheme.primary)
                     }
@@ -830,7 +857,8 @@ fun GraphScreen(
                                     .fillMaxWidth()
                                     .clickable {
                                         viewModel.selectNodeForPreview(neighborId)
-                                        webView?.evaluateJavascript("selectNode('$neighborId')", null)
+                                        val escapedId = JSONObject.quote(neighborId)
+                                        webView?.evaluateJavascript("selectNode($escapedId)", null)
                                     }
                             ) {
                                 Row(
@@ -856,5 +884,14 @@ fun GraphScreen(
                 Spacer(Modifier.height(24.dp))
             }
         }
+    }
+}
+
+internal fun shouldBlockGraphWebViewRequest(urlString: String?, scheme: String?): Boolean {
+    val normalizedScheme = scheme?.trim()?.lowercase(java.util.Locale.ROOT) ?: return false
+    return when (normalizedScheme) {
+        "http", "https", "ftp", "content" -> true
+        "file" -> urlString?.startsWith("file:///android_asset/") != true
+        else -> false
     }
 }

@@ -21,6 +21,9 @@ interface SourceDocumentDao {
     @Update
     suspend fun updateSourceDocument(doc: SourceDocumentEntity)
 
+    @Query("SELECT COUNT(*) FROM source_documents")
+    suspend fun countSourceDocuments(): Int
+
     @Query("DELETE FROM source_documents WHERE id = :id")
     suspend fun deleteSourceDocument(id: String)
 }

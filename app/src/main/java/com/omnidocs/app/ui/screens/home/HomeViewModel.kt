@@ -228,11 +228,17 @@ class HomeViewModel @Inject constructor(
         onNoteCreated: (String) -> Unit
     ) {
         if (payload.sharedUris.isNotEmpty()) {
-            val firstUri = payload.sharedUris.first()
-            val resolvedMime = context.contentResolver.getType(firstUri)
+            val safeUri = payload.sharedUris.firstOrNull {
+                com.omnidocs.app.security.IncomingUriValidator.isSafeIncomingShareUri(context, it)
+            }
+            if (safeUri == null) {
+                _snackbarEvent.tryEmit("Blocked unsafe shared file URI")
+                return
+            }
+            val resolvedMime = context.contentResolver.getType(safeUri)
                 ?: payload.mimeType
                 ?: "application/octet-stream"
-            importFile(firstUri, resolvedMime)
+            importFile(safeUri, resolvedMime)
             return
         }
 
@@ -291,6 +297,10 @@ class HomeViewModel @Inject constructor(
      * Executes the Import to Knowledge agent pipeline and prompts user review.
      */
     fun importFile(uri: Uri, mimeType: String) {
+        if (!com.omnidocs.app.security.IncomingUriValidator.isSafeIncomingShareUri(context, uri)) {
+            _snackbarEvent.tryEmit("Blocked unsafe file URI")
+            return
+        }
         importJob?.cancel()
         importJob = viewModelScope.launch {
             _isProcessingImport.value = true
@@ -651,7 +661,9 @@ class HomeViewModel @Inject constructor(
 
     private fun shareAsHtml(notes: List<Note>, fileName: String) {
         val body = notes.joinToString("\n<hr/>\n") { note ->
-            "<h1>${note.title}</h1>\n${note.content}"
+            val safeTitle = com.omnidocs.app.util.sanitizeForHtml(note.title)
+            val safeContent = com.omnidocs.app.util.HtmlSanitizer.sanitize(note.content)
+            "<h1>$safeTitle</h1>\n$safeContent"
         }
         val html = """
             <!DOCTYPE html>

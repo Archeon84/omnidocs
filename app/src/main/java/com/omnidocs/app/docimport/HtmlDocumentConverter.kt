@@ -19,7 +19,7 @@ class HtmlDocumentConverter : DocumentConverter {
         return try {
             val inputStream = context.contentResolver.openInputStream(uri)
                 ?: return ConversionOutcome.Failure("Couldn't open \"$fileName\"")
-            val rawHtml = inputStream.bufferedReader().use { it.readText() }
+            val rawHtml = ImportStreamLimits.readBoundedText(inputStream, fileName)
 
             if (rawHtml.isBlank()) return ConversionOutcome.Failure("No text content found in \"$fileName\"")
 

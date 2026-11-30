@@ -18,7 +18,11 @@ class DocxDocumentConverter : DocumentConverter {
         return try {
             val inputStream = context.contentResolver.openInputStream(uri)
                 ?: return ConversionOutcome.Failure("Couldn't open \"$fileName\"")
-            val (title, html, plain) = inputStream.use { stream ->
+            val (title, html, plain) = ImportStreamLimits.openBoundedStream(
+                inputStream = inputStream,
+                maxBytes = ImportStreamLimits.MAX_BINARY_IMPORT_BYTES,
+                fileName = fileName
+            ).use { stream ->
                 XWPFDocument(stream).use { doc ->
                     val docTitle = try {
                         doc.properties?.coreProperties?.title?.ifBlank { null }
@@ -31,6 +35,11 @@ class DocxDocumentConverter : DocumentConverter {
                     val plainBuilder = StringBuilder()
 
                     for (body in doc.bodyElements) {
+                        if (plainBuilder.length >= ImportStreamLimits.MAX_TEXT_IMPORT_CHARS) {
+                            htmlBuilder.appendLine("<p><em>[Document truncated: exceeded character limit]</em></p>")
+                            plainBuilder.appendLine("[Document truncated: exceeded character limit]")
+                            break
+                        }
                         when (body) {
                             is org.apache.poi.xwpf.usermodel.XWPFParagraph -> {
                                 val text = body.text.trim()

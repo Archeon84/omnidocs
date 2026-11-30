@@ -24,6 +24,9 @@ interface ContentBlockDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertBlock(block: ContentBlockEntity)
 
+    @Query("SELECT COUNT(*) FROM content_blocks")
+    suspend fun countContentBlocks(): Int
+
     @Query("DELETE FROM content_blocks WHERE noteId = :noteId")
     suspend fun deleteBlocksForNote(noteId: String)
 

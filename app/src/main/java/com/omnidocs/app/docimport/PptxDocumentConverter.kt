@@ -20,25 +20,37 @@ class PptxDocumentConverter : DocumentConverter {
         return try {
             val inputStream = context.contentResolver.openInputStream(uri)
                 ?: return ConversionOutcome.Failure("Couldn't open \"$fileName\"")
-            val slideshow = XMLSlideShow(inputStream)
+            val (title, html, plain) = ImportStreamLimits.openBoundedStream(
+                inputStream = inputStream,
+                maxBytes = ImportStreamLimits.MAX_BINARY_IMPORT_BYTES,
+                fileName = fileName
+            ).use { stream ->
+                XMLSlideShow(stream).use { slideshow ->
+                    if (slideshow.slides.size > ImportStreamLimits.MAX_PPTX_SLIDES) {
+                        throw ImportStreamLimits.ImportLimitExceededException(
+                            "\"$fileName\" exceeds maximum slide limit (${ImportStreamLimits.MAX_PPTX_SLIDES} slides)"
+                        )
+                    }
+                    val docTitle = fileName.substringBeforeLast('.')
+                    val htmlBuilder = StringBuilder()
+                    val plainBuilder = StringBuilder()
 
-            val title = fileName.substringBeforeLast('.')
-            val htmlBuilder = StringBuilder()
-            val plainBuilder = StringBuilder()
+                    for ((idx, slide) in slideshow.slides.withIndex()) {
+                        if (plainBuilder.length >= ImportStreamLimits.MAX_TEXT_IMPORT_CHARS) {
+                            htmlBuilder.appendLine("<p><em>[Presentation truncated: exceeded character limit]</em></p>")
+                            plainBuilder.appendLine("[Presentation truncated: exceeded character limit]")
+                            break
+                        }
+                        htmlBuilder.appendLine("<h2>Slide ${idx + 1}</h2>")
+                        plainBuilder.appendLine("=== Slide ${idx + 1} ===")
 
-            for ((idx, slide) in slideshow.slides.withIndex()) {
-                htmlBuilder.appendLine("<h2>Slide ${idx + 1}</h2>")
-                plainBuilder.appendLine("=== Slide ${idx + 1} ===")
-
-                extractSlideText(slide, htmlBuilder, plainBuilder)
-                htmlBuilder.appendLine()
-                plainBuilder.appendLine()
+                        extractSlideText(slide, htmlBuilder, plainBuilder)
+                        htmlBuilder.appendLine()
+                        plainBuilder.appendLine()
+                    }
+                    Triple(docTitle, htmlBuilder.toString().trim(), plainBuilder.toString().trim())
+                }
             }
-
-            slideshow.close()
-
-            val html = htmlBuilder.toString().trim()
-            val plain = plainBuilder.toString().trim()
 
             if (html.isEmpty()) return ConversionOutcome.Failure("No text content found in \"$fileName\"")
 
