@@ -228,6 +228,25 @@ class SyncQueueManagerTest {
     }
 
     @Test
+    fun testApplyMerge_remoteContentWinWithLocalTitleChange_remainsUnsynced() {
+        val local = createNote("m2", "Local Edited Title", "base body", isSynced = false)
+        val remote = createNote("m2", "Remote Title", "Remote Edited Body", isSynced = true)
+        val merged = NoteMergeResult(
+            noteId = "m2",
+            title = "Local Edited Title",
+            content = "Remote Edited Body",
+            tags = "[]",
+            isResolved = true
+        )
+
+        val result = syncManager.applyMerge(local, remote, merged)
+
+        assertEquals("Local Edited Title", result.title)
+        assertEquals("Remote Edited Body", result.content)
+        assertFalse("Merged row with local title edits must stay unsynced for push", result.isSynced)
+    }
+
+    @Test
     fun testComputeBackoffDelayMs_exponentialProgression() {
         assertEquals(0L, SyncQueueManager.computeBackoffDelayMs(0))
         assertEquals(1000L, SyncQueueManager.computeBackoffDelayMs(1))

@@ -3,6 +3,7 @@ package com.omnidocs.app.ui.screens.ask
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.omnidocs.app.agent.Citation
+import com.omnidocs.app.agent.RagSelfImprovementEngine
 import com.omnidocs.app.agent.ResearchCoordinator
 import com.omnidocs.app.ai.LlamaCppService
 import com.omnidocs.app.ai.ModelDownloadManager
@@ -36,7 +37,15 @@ data class GroundedAskMessage(
     /** True when generation was cut short (token/context/thermal/stall). */
     val answerIncomplete: Boolean = false,
     /** Native stop reason name: "eos", "max_tokens", "ctx_full", ... */
-    val stopReason: String = "unknown"
+    val stopReason: String = "unknown",
+    /** Durable job ID for linking explicit/implicit RAG feedback. */
+    val jobId: String = "",
+    /** User rating: +1 helpful, -1 unhelpful, 0 unrated. */
+    val userRating: Int = 0,
+    /** True when served directly from [com.omnidocs.app.agent.RagAnswerCache]. */
+    val fromCache: Boolean = false,
+    /** Number of adaptive query-rewrite retries executed. */
+    val rewriteAttempts: Int = 0
 )
 
 /**
@@ -49,7 +58,8 @@ class AskNotesViewModel @Inject constructor(
     private val llamaCppService: LlamaCppService,
     private val modelDownloadManager: ModelDownloadManager,
     private val modelPreferences: ModelPreferences,
-    thermalBudgetManager: ThermalBudgetManager? = null
+    thermalBudgetManager: ThermalBudgetManager? = null,
+    private val selfImprovementEngine: RagSelfImprovementEngine? = null
 ) : ViewModel() {
 
     private val _messages = MutableStateFlow<List<GroundedAskMessage>>(emptyList())
@@ -76,8 +86,14 @@ class AskNotesViewModel @Inject constructor(
             ?: MutableStateFlow(false)
 
     private var askJob: Job? = null
+    private var lastFailedQuery: Pair<String, Long>? = null
 
-    fun ask(question: String, language: String = "en", searchQuery: String? = null) {
+    fun ask(
+        question: String,
+        language: String = "en",
+        searchQuery: String? = null,
+        bypassCache: Boolean = false
+    ) {
         if (question.isBlank() || _isLoading.value) return
         _isLoading.value = true
         _error.value = null
@@ -94,10 +110,21 @@ class AskNotesViewModel @Inject constructor(
                     language = language,
                     searchQuery = effectiveSearch,
                     conversationHistory = conversationHistory,
+                    bypassCache = bypassCache,
                     onAnswerToken = { token ->
                         _streamingText.value = _streamingText.value + token
                     }
                 )
+                val now = System.currentTimeMillis()
+                if (result.insufficientEvidence || !result.isVerified) {
+                    lastFailedQuery = question to now
+                } else {
+                    val prevFailed = lastFailedQuery
+                    if (prevFailed != null && (now - prevFailed.second) <= REFORMULATION_WINDOW_MS) {
+                        selfImprovementEngine?.recordQueryReformulation(prevFailed.first, question)
+                    }
+                    lastFailedQuery = null
+                }
                 _messages.value = _messages.value + GroundedAskMessage(
                     question = result.question,
                     answer = result.answer,
@@ -108,7 +135,10 @@ class AskNotesViewModel @Inject constructor(
                     durationMs = result.durationMs,
                     ruleBased = result.ruleBased,
                     answerIncomplete = result.answerIncomplete,
-                    stopReason = result.stopReason
+                    stopReason = result.stopReason,
+                    jobId = result.jobId,
+                    fromCache = result.fromCache,
+                    rewriteAttempts = result.rewriteAttempts
                 )
             } catch (e: CancellationException) {
                 // Stopped by user; leave current messages untouched
@@ -121,8 +151,26 @@ class AskNotesViewModel @Inject constructor(
         }
     }
 
+    fun submitFeedback(message: GroundedAskMessage, rating: Int) {
+        val clamped = rating.coerceIn(-1, 1)
+        if (message.jobId.isBlank() || clamped == 0) return
+        _messages.value = _messages.value.map { msg ->
+            if (msg.jobId == message.jobId) msg.copy(userRating = clamped) else msg
+        }
+        viewModelScope.launch {
+            selfImprovementEngine?.recordExplicitFeedback(message.jobId, clamped)
+        }
+    }
+
+    fun recordCitationClick(message: GroundedAskMessage, citation: Citation) {
+        if (message.jobId.isBlank() || citation.noteId.isBlank()) return
+        viewModelScope.launch {
+            selfImprovementEngine?.recordCitationClick(message.jobId, citation.noteId)
+        }
+    }
+
     fun retry(message: GroundedAskMessage) {
-        ask(message.question)
+        ask(message.question, bypassCache = true)
     }
 
     fun continueAnswer(message: GroundedAskMessage) {
@@ -131,22 +179,29 @@ class AskNotesViewModel @Inject constructor(
     }
 
     fun stop() {
+        val wasActive = askJob?.isActive == true || _isLoading.value
         askJob?.cancel()
         askJob = null
-        llamaCppService.stopGeneration()
+        if (wasActive) {
+            llamaCppService.stopGeneration()
+        }
         _isLoading.value = false
         _streamingText.value = ""
     }
 
     override fun onCleared() {
+        val wasActive = askJob?.isActive == true || _isLoading.value
         askJob?.cancel()
-        // The native stream holds modelMutex: without an explicit stop it
-        // outlives the screen and wedges future inference until the watchdog.
-        llamaCppService.stopGeneration()
+        if (wasActive) {
+            // The native stream holds inferenceMutex: without an explicit stop it
+            // outlives the screen and delays future inference until completion.
+            llamaCppService.stopGeneration()
+        }
         super.onCleared()
     }
 
     companion object {
+        private const val REFORMULATION_WINDOW_MS = 45_000L
         private val ANAPHORIC_PRONOUN_REGEX = Regex("""(?i)\b(it|its|they|them|their|this|that|these|those|she|her|he|him|his)\b""")
 
         internal fun deriveEffectiveSearchQuery(question: String, lastMessage: GroundedAskMessage?): String {

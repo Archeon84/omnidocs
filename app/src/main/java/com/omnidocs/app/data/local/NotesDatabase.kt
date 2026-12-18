@@ -27,6 +27,9 @@ import com.omnidocs.app.data.local.entity.NoteEntity
 import com.omnidocs.app.data.local.entity.NoteFtsEntity
 import com.omnidocs.app.data.local.entity.NoteLinkEntity
 import com.omnidocs.app.data.local.entity.NoteVersionEntity
+import com.omnidocs.app.data.local.entity.RagAdaptiveParamEntity
+import com.omnidocs.app.data.local.entity.RagFeedbackEntity
+import com.omnidocs.app.data.local.entity.RagLearnedAliasEntity
 import com.omnidocs.app.data.local.entity.RecordingEntity
 import com.omnidocs.app.data.local.entity.SavedSearchEntity
 import com.omnidocs.app.data.local.entity.SourceDocumentEntity
@@ -48,9 +51,10 @@ import java.security.SecureRandom
         AgentJobEntity::class, AgentEventEntity::class,
         SourceDocumentEntity::class, ContentBlockEntity::class,
         AiArtifactEntity::class, FlashcardEntity::class,
-        ChatSessionEntity::class, ChatMessageEntity::class
+        ChatSessionEntity::class, ChatMessageEntity::class,
+        RagFeedbackEntity::class, RagAdaptiveParamEntity::class, RagLearnedAliasEntity::class
     ],
-    version = 20,
+    version = 21,
     exportSchema = false
 )
 abstract class NotesDatabase : RoomDatabase() {
@@ -76,6 +80,7 @@ abstract class NotesDatabase : RoomDatabase() {
     abstract fun aiArtifactDao(): AiArtifactDao
     abstract fun flashcardDao(): FlashcardDao
     abstract fun chatDao(): ChatDao
+    abstract fun ragSelfImprovementDao(): RagSelfImprovementDao
 
     companion object {
         private const val TAG = "NotesDatabase"
@@ -182,8 +187,16 @@ abstract class NotesDatabase : RoomDatabase() {
                              msg.contains("encrypted", ignoreCase = true) ||
                              msg.contains("corrupt", ignoreCase = true))
 
-                        if (!isKeyOrCorruptionError) {
-                            Log.e(TAG, "Transient or non-corruption error while testing database open; preserving existing DB", e)
+                        if (!shouldResetUnopenableDatabase(isKeyOrCorruptionError, passwordResult.verified)) {
+                            if (!passwordResult.verified) {
+                                Log.e(
+                                    TAG,
+                                    "Existing database cannot be opened and KeyStore passphrase could not be verified; preserving existing DB and wrapped key.",
+                                    e
+                                )
+                            } else {
+                                Log.e(TAG, "Transient or non-corruption error while testing database open; preserving existing DB", e)
+                            }
                             throw e
                         }
 
@@ -229,7 +242,7 @@ abstract class NotesDatabase : RoomDatabase() {
                     "notes_database"
                 )
                 .openHelperFactory(factory)
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13, MIGRATION_13_14, MIGRATION_14_15, MIGRATION_15_16, MIGRATION_16_17, MIGRATION_17_18, MIGRATION_18_19, MIGRATION_19_20)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13, MIGRATION_13_14, MIGRATION_14_15, MIGRATION_15_16, MIGRATION_16_17, MIGRATION_17_18, MIGRATION_18_19, MIGRATION_19_20, MIGRATION_20_21)
                 .fallbackToDestructiveMigrationOnDowngrade()
                 .build()
                 INSTANCE = instance
@@ -239,6 +252,11 @@ abstract class NotesDatabase : RoomDatabase() {
 
         private const val KEY_LEGACY = "db_passphrase"
         private const val KEY_KEYSTORE_ENCRYPTED = "db_passphrase_keystore_enc"
+
+        internal fun shouldResetUnopenableDatabase(
+            isKeyOrCorruptionError: Boolean,
+            passphraseVerified: Boolean
+        ): Boolean = isKeyOrCorruptionError && passphraseVerified
 
         /**
          * Returns a stable encryption passphrase for SQLCipher.

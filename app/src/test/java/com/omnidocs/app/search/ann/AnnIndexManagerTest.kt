@@ -133,4 +133,40 @@ class AnnIndexManagerTest {
         assertTrue(matches.isNotEmpty())
         assertTrue(matches.any { it.noteId == "doc0" || it.noteId == "doc4" })
     }
+
+    @Test
+    fun annIndexManager_incrementalSyncCorpus_addsNewEmbeddings() {
+        val manager = AnnIndexManager()
+
+        fun makeEntity(i: Int) = EmbeddingEntity(
+            id = "note:doc$i:0:model",
+            sourceType = "note",
+            sourceId = "doc$i",
+            chunkHash = "hash$i",
+            modelName = "model",
+            embeddingVector = ByteArray(4),
+            createdAt = 1000L,
+            chunkText = "Text $i",
+            sectionHeader = "Header $i",
+            startOffset = 0,
+            endOffset = 10,
+            chunkIndex = 0
+        )
+
+        val initial = (0 until 3).map(::makeEntity)
+        manager.syncCorpus(initial) { entity ->
+            val idx = entity.sourceId.removePrefix("doc").toInt()
+            FloatArray(4) { if (it == idx % 4) 1.0f else 0.0f }
+        }
+        assertEquals(3, manager.size())
+        assertTrue(manager.hasMetadata("note:doc2:0:model"))
+
+        val expanded = (0 until 5).map(::makeEntity)
+        manager.syncCorpus(expanded) { entity ->
+            val idx = entity.sourceId.removePrefix("doc").toInt()
+            FloatArray(4) { if (it == idx % 4) 1.0f else 0.0f }
+        }
+        assertEquals(5, manager.size())
+        assertTrue(manager.hasMetadata("note:doc4:0:model"))
+    }
 }

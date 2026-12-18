@@ -13,7 +13,7 @@ private const val TAG = "DeviceCapabilityManager"
  * Categorization of physical device hardware capability based on total RAM.
  */
 enum class DeviceHardwareTier {
-    /** < 4 GB RAM: Budget / Android Go devices. Best suited for ultra-light models (<=0.5B). */
+    /** < 4 GB RAM: Budget / Android Go devices. Best suited for ultra-light models (<=0.8B). */
     LOW,
     /** 4 GB - 6 GB RAM: Mid-tier devices. Capable of <=2B models with moderate context. */
     MID,
@@ -106,7 +106,7 @@ class DeviceCapabilityManager @Inject constructor(
 
     /**
      * Resolves the hardware-recommended default model ID:
-     * - "qwen_2_5_0_5b" (Qwen 2.5 0.5B) when physical RAM < 6.0 GB
+     * - "noteflow_qwen3_5_0_8b" (NoteFlow Qwen 3.5 0.8B) when physical RAM < 6.0 GB
      * - "gemma_4_e2b" (Gemma 4 E2B) when physical RAM >= 6.0 GB
      */
     fun getDefaultModelId(customMemInfo: ActivityManager.MemoryInfo? = null): String {
@@ -120,7 +120,7 @@ class DeviceCapabilityManager @Inject constructor(
          */
         const val LOW_RAM_THRESHOLD_GB = 6.0
 
-        const val DEFAULT_LOW_RAM_MODEL_ID = "qwen_2_5_0_5b"
+        const val DEFAULT_LOW_RAM_MODEL_ID = "noteflow_qwen3_5_0_8b"
         const val DEFAULT_HIGH_RAM_MODEL_ID = "gemma_4_e2b"
     }
 }

@@ -112,6 +112,47 @@ struct USearchIndexContext {
     }
 };
 
+template <typename ResultT>
+inline bool check_and_log_error(ResultT& res, const char* op) noexcept {
+    if (!res.error) return true;
+    const char* msg = res.error.release();
+    LOGE("%s error: %s", op, msg ? msg : "unknown");
+    return false;
+}
+
+bool load_vectors_from_file(const std::string& vecPath, USearchIndexContext* ctx) {
+    std::ifstream in(vecPath, std::ios::binary);
+    if (!in) return false;
+
+    uint32_t magic = 0;
+    uint32_t dim = 0;
+    uint64_t count = 0;
+    in.read(reinterpret_cast<char*>(&magic), sizeof(magic));
+    in.read(reinterpret_cast<char*>(&dim), sizeof(dim));
+    in.read(reinterpret_cast<char*>(&count), sizeof(count));
+    if (!in || magic != 0x55535643 || dim != ctx->dimensions) {
+        LOGE("load_vectors_from_file format error (magic=0x%x, dim=%u)", magic, dim);
+        return false;
+    }
+
+    std::unordered_map<int64_t, std::vector<float>> loaded;
+    loaded.reserve(count);
+    for (uint64_t i = 0; i < count; ++i) {
+        int64_t k = 0;
+        in.read(reinterpret_cast<char*>(&k), sizeof(k));
+        std::vector<float> v(dim);
+        in.read(reinterpret_cast<char*>(v.data()), sizeof(float) * dim);
+        if (!in) {
+            LOGE("load_vectors_from_file truncated at entry %llu/%llu",
+                 static_cast<unsigned long long>(i), static_cast<unsigned long long>(count));
+            return false;
+        }
+        loaded[k] = std::move(v);
+    }
+    ctx->vectors = std::move(loaded);
+    return true;
+}
+
 } // namespace
 
 extern "C" {
@@ -153,25 +194,50 @@ Java_com_omnidocs_app_search_ann_USearchNative_nativeAdd(
     if (!data) return JNI_FALSE;
 
     bool success = false;
-    {
+    try {
         std::lock_guard<std::mutex> lock(ctx->mutex);
-        ctx->vectors[key] = std::vector<float>(data, data + ctx->dimensions);
+        if (ctx->index.is_immutable()) {
+            LOGE("nativeAdd: index is immutable (loaded via view)");
+        } else {
+            auto prevIt = ctx->vectors.find(key);
+            bool hadPrev = (prevIt != ctx->vectors.end());
+            std::vector<float> prevVec;
+            if (hadPrev) prevVec = prevIt->second;
 
-        if (ctx->index.size() + 1 >= ctx->index.capacity()) {
-            unum::usearch::index_limits_t limits;
-            limits.members = std::max(ctx->index.size() * 2, size_t(128));
-            limits.threads_add = 1;
-            limits.threads_search = 1;
-            ctx->index.reserve(limits);
-        }
+            ctx->vectors[key] = std::vector<float>(data, data + ctx->dimensions);
 
-        unum::usearch::index_update_config_t config;
-        config.expansion = ctx->expansion_add;
-        auto res = ctx->index.add(key, data, ctx->metric(), config);
-        success = !res.error;
-        if (!success) {
-            LOGE("nativeAdd index.add error: %s", res.error.what());
+            bool capacityOk = true;
+            if (ctx->index.size() + 1 >= ctx->index.capacity()) {
+                unum::usearch::index_limits_t limits;
+                limits.members = std::max(ctx->index.size() * 2, size_t(128));
+                limits.threads_add = 1;
+                limits.threads_search = 1;
+                capacityOk = ctx->index.reserve(limits);
+            }
+
+            if (capacityOk) {
+                unum::usearch::index_update_config_t config;
+                config.expansion = ctx->expansion_add;
+                auto res = ctx->index.add(key, data, ctx->metric(), config);
+                success = check_and_log_error(res, "nativeAdd index.add");
+            } else {
+                LOGE("nativeAdd: reserve failed");
+            }
+
+            if (!success) {
+                if (hadPrev) {
+                    ctx->vectors[key] = std::move(prevVec);
+                } else {
+                    ctx->vectors.erase(key);
+                }
+            }
         }
+    } catch (const std::exception& e) {
+        LOGE("nativeAdd exception: %s", e.what());
+        success = false;
+    } catch (...) {
+        LOGE("nativeAdd unknown exception");
+        success = false;
     }
 
     env->ReleaseFloatArrayElements(vectorArray, data, JNI_ABORT);
@@ -198,13 +264,13 @@ Java_com_omnidocs_app_search_ann_USearchNative_nativeSearch(
     std::vector<int64_t> keys;
     std::vector<float> distances;
 
-    {
+    try {
         std::lock_guard<std::mutex> lock(ctx->mutex);
         if (ctx->index.size() > 0) {
             unum::usearch::index_search_config_t config;
             config.expansion = ctx->expansion_search;
             auto res = ctx->index.search(queryData, static_cast<size_t>(wanted), ctx->metric(), config);
-            if (!res.error) {
+            if (check_and_log_error(res, "nativeSearch")) {
                 size_t count = std::min(res.size(), static_cast<size_t>(wanted));
                 keys.resize(count);
                 distances.resize(count);
@@ -213,10 +279,16 @@ Java_com_omnidocs_app_search_ann_USearchNative_nativeSearch(
                     keys[i] = match.member.key;
                     distances[i] = match.distance;
                 }
-            } else {
-                LOGE("nativeSearch error: %s", res.error.what());
             }
         }
+    } catch (const std::exception& e) {
+        LOGE("nativeSearch exception: %s", e.what());
+        keys.clear();
+        distances.clear();
+    } catch (...) {
+        LOGE("nativeSearch unknown exception");
+        keys.clear();
+        distances.clear();
     }
 
     env->ReleaseFloatArrayElements(queryArray, queryData, JNI_ABORT);
@@ -241,13 +313,13 @@ Java_com_omnidocs_app_search_ann_USearchNative_nativeSave(
     if (!path) return JNI_FALSE;
 
     bool ok = false;
-    {
+    try {
         std::lock_guard<std::mutex> lock(ctx->mutex);
         std::string graphPath = std::string(path) + ".usearch";
         std::string vecPath = std::string(path) + ".usearch.vec";
 
         auto res = ctx->index.save(graphPath.c_str());
-        if (!res.error) {
+        if (check_and_log_error(res, "nativeSave graph")) {
             std::ofstream out(vecPath, std::ios::binary);
             if (out) {
                 uint32_t magic = 0x55535643;
@@ -263,11 +335,15 @@ Java_com_omnidocs_app_search_ann_USearchNative_nativeSave(
                     out.write(reinterpret_cast<const char*>(kv.second.data()), sizeof(float) * dim);
                 }
                 out.close();
-                ok = true;
+                ok = static_cast<bool>(out);
             }
-        } else {
-            LOGE("nativeSave graph error: %s", res.error.what());
         }
+    } catch (const std::exception& e) {
+        LOGE("nativeSave exception: %s", e.what());
+        ok = false;
+    } catch (...) {
+        LOGE("nativeSave unknown exception");
+        ok = false;
     }
 
     env->ReleaseStringUTFChars(pathStr, path);
@@ -285,41 +361,24 @@ Java_com_omnidocs_app_search_ann_USearchNative_nativeLoad(
     if (!path) return JNI_FALSE;
 
     bool ok = false;
-    {
+    try {
         std::lock_guard<std::mutex> lock(ctx->mutex);
         std::string graphPath = std::string(path) + ".usearch";
         std::string vecPath = std::string(path) + ".usearch.vec";
 
-        std::ifstream in(vecPath, std::ios::binary);
-        if (in) {
-            uint32_t magic = 0;
-            uint32_t dim = 0;
-            uint64_t count = 0;
-            in.read(reinterpret_cast<char*>(&magic), sizeof(magic));
-            in.read(reinterpret_cast<char*>(&dim), sizeof(dim));
-            in.read(reinterpret_cast<char*>(&count), sizeof(count));
-
-            if (magic == 0x55535643 && dim == ctx->dimensions) {
+        if (load_vectors_from_file(vecPath, ctx)) {
+            auto res = ctx->index.load(graphPath.c_str());
+            ok = check_and_log_error(res, "nativeLoad graph");
+            if (!ok) {
                 ctx->vectors.clear();
-                ctx->vectors.reserve(count);
-                for (uint64_t i = 0; i < count; ++i) {
-                    int64_t k = 0;
-                    in.read(reinterpret_cast<char*>(&k), sizeof(k));
-                    std::vector<float> v(dim);
-                    in.read(reinterpret_cast<char*>(v.data()), sizeof(float) * dim);
-                    ctx->vectors[k] = std::move(v);
-                }
-                in.close();
-
-                auto res = ctx->index.load(graphPath.c_str());
-                ok = !res.error;
-                if (!ok) {
-                    LOGE("nativeLoad graph error: %s", res.error.what());
-                }
-            } else {
-                LOGE("nativeLoad vector format error (magic=0x%x, dim=%u)", magic, dim);
             }
         }
+    } catch (const std::exception& e) {
+        LOGE("nativeLoad exception: %s", e.what());
+        ok = false;
+    } catch (...) {
+        LOGE("nativeLoad unknown exception");
+        ok = false;
     }
 
     env->ReleaseStringUTFChars(pathStr, path);
@@ -338,39 +397,24 @@ Java_com_omnidocs_app_search_ann_USearchNative_nativeView(
     if (!path) return JNI_FALSE;
 
     bool ok = false;
-    {
+    try {
         std::lock_guard<std::mutex> lock(ctx->mutex);
         std::string graphPath = std::string(path) + ".usearch";
         std::string vecPath = std::string(path) + ".usearch.vec";
 
-        std::ifstream in(vecPath, std::ios::binary);
-        if (in) {
-            uint32_t magic = 0;
-            uint32_t dim = 0;
-            uint64_t count = 0;
-            in.read(reinterpret_cast<char*>(&magic), sizeof(magic));
-            in.read(reinterpret_cast<char*>(&dim), sizeof(dim));
-            in.read(reinterpret_cast<char*>(&count), sizeof(count));
-
-            if (magic == 0x55535643 && dim == ctx->dimensions) {
+        if (load_vectors_from_file(vecPath, ctx)) {
+            auto res = ctx->index.view(graphPath.c_str());
+            ok = check_and_log_error(res, "nativeView graph");
+            if (!ok) {
                 ctx->vectors.clear();
-                ctx->vectors.reserve(count);
-                for (uint64_t i = 0; i < count; ++i) {
-                    int64_t k = 0;
-                    in.read(reinterpret_cast<char*>(&k), sizeof(k));
-                    std::vector<float> v(dim);
-                    in.read(reinterpret_cast<char*>(v.data()), sizeof(float) * dim);
-                    ctx->vectors[k] = std::move(v);
-                }
-                in.close();
-
-                auto res = ctx->index.view(graphPath.c_str());
-                ok = !res.error;
-                if (!ok) {
-                    LOGE("nativeView graph error: %s", res.error.what());
-                }
             }
         }
+    } catch (const std::exception& e) {
+        LOGE("nativeView exception: %s", e.what());
+        ok = false;
+    } catch (...) {
+        LOGE("nativeView unknown exception");
+        ok = false;
     }
 
     env->ReleaseStringUTFChars(pathStr, path);

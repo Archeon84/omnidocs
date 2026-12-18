@@ -169,11 +169,14 @@ Rules:
 - For tasks, only extract items that clearly require action
 - Return ONLY valid JSON, no other text"""
 
-        val userPrompt = "Extract evidence from this text:\n\n${truncateText(text, 3000)}"
+        val isCompact = model.ragPromptProfile == RagPromptProfile.COMPACT_SUB_1B
+        val inputLimit = if (isCompact) 2200 else 3000
+        val maxOut = if (isCompact) 1280 else 2000
+        val userPrompt = "Extract evidence from this text:\n\n${truncateText(text, inputLimit)}"
 
         return try {
-            val prompt = PromptBuilder.buildPrompt(model.promptFormat, systemPrompt, userPrompt)
-            val result = llamaCppService.generate(prompt, maxTokens = 2000) ?: return null
+            val prompt = PromptBuilder.buildPrompt(model.promptFormat, systemPrompt, userPrompt, model)
+            val result = llamaCppService.generate(prompt, maxTokens = maxOut) ?: return null
             val cleaned = AiOutputProcessor.process(result)
             parseAndStore(noteId, cleaned, text)
         } catch (e: Exception) {

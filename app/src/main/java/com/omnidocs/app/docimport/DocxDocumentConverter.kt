@@ -48,10 +48,17 @@ class DocxDocumentConverter : DocumentConverter {
                                     val tag = headingTag(body.style)
                                     if (tag != null) {
                                         htmlBuilder.appendLine("<$tag>$escaped</$tag>")
+                                        val mdPrefix = when (tag) {
+                                            "h1" -> "# "
+                                            "h2" -> "## "
+                                            "h3" -> "### "
+                                            else -> "## "
+                                        }
+                                        plainBuilder.appendLine("$mdPrefix$text")
                                     } else {
                                         htmlBuilder.appendLine("<p>$escaped</p>")
+                                        plainBuilder.appendLine(text)
                                     }
-                                    plainBuilder.appendLine(text)
                                 }
                             }
                             is org.apache.poi.xwpf.usermodel.XWPFTable -> {
@@ -109,9 +116,12 @@ class DocxDocumentConverter : DocumentConverter {
 
     private fun renderTablePlainText(table: org.apache.poi.xwpf.usermodel.XWPFTable): String {
         val sb = StringBuilder()
-        for (row in table.rows) {
-            val cells = row.tableCells.map { it.text.trim() }
-            sb.appendLine(cells.joinToString(" | "))
+        for ((rowIndex, row) in table.rows.withIndex()) {
+            val cells = row.tableCells.map { it.text.trim().replace("|", "\\|") }
+            sb.appendLine("| ${cells.joinToString(" | ")} |")
+            if (rowIndex == 0 && cells.isNotEmpty()) {
+                sb.appendLine("| ${List(cells.size) { "---" }.joinToString(" | ")} |")
+            }
         }
         return sb.toString()
     }

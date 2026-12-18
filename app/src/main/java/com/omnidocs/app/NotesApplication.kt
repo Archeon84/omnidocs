@@ -37,8 +37,14 @@ class NotesApplication : Application() {
         super.onCreate()
         // Execute startup security and integrity verification
         val isReleaseBuild = (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0
+        val releaseSignatures = BuildConfig.RELEASE_CERT_SHA256
+            .split(',')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .toSet()
         val integrityResult = com.omnidocs.app.security.AppIntegrityGuard.checkIntegrity(
             context = this,
+            authorizedReleaseSignatures = releaseSignatures,
             isReleaseBuild = isReleaseBuild
         )
         if (!integrityResult.isValid) {
@@ -49,6 +55,7 @@ class NotesApplication : Application() {
         }
 
         com.omnidocs.app.notification.OmniNotificationManager.createNotificationChannels(this)
+        com.omnidocs.app.util.ExportCacheCleaner.pruneStaleExports(this)
         workManagerCoordinator.schedulePeriodicDailyHealthScan()
         workManagerCoordinator.schedulePeriodicReminders()
         preloadGenerativeModel()

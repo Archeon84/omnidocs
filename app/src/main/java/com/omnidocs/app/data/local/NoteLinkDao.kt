@@ -32,4 +32,7 @@ interface NoteLinkDao {
 
     @Query("SELECT * FROM note_links")
     suspend fun getAllLinksSync(): List<NoteLinkEntity>
+
+    @Query("UPDATE note_links SET confidence = :confidence WHERE id = :id")
+    suspend fun updateLinkConfidence(id: String, confidence: Float)
 }

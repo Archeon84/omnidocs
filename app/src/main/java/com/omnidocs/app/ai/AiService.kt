@@ -76,42 +76,34 @@ class AiService @Inject constructor(
     ): String? {
         val model = getActiveModel() ?: return null
         val langName = getLanguageName(language)
-        val langInstruction = if (language != "en") "\nEnsure the output is written in $langName." else ""
+        val langInstruction = if (language != "en") "\nWrite the output in $langName." else ""
 
         val (systemPrompt, userPrompt) = when (task) {
             "summarize" -> Pair(
-                "You are an expert summarizer. Your task is to produce a clean, structured summary of the text.\n\n" +
-                "Format rules:\n" +
-                "• Start each point with '• '\n" +
-                "• Group points under bold headers (e.g. **Key Insights**, **Action Items**)\n" +
-                "• Capture core facts, names, figures, and conclusions accurately\n" +
-                "• End with a one-line '**Key Takeaway**'\n" +
-                "• Keep total output concise (roughly 120-220 words unless the source is very short)\n" +
-                "• Do NOT output thinking tags (<think>...</think>) or internal reasoning monologue\n" +
-                "• Output only the structured summary with no preamble or conversational filler$langInstruction",
-                "Summarize the following text in $langName:\n\n${truncateText(text, task)}"
+                "You are an expert note summarizer. Produce a clean, factual summary.\n\n" +
+                "Rules:\n" +
+                "• Group bullet points (`• `) under bold headings (e.g. **Key Insights**, **Action Items**)\n" +
+                "• Preserve names, figures, dates, and conclusions accurately\n" +
+                "• End with a one-line `**Key Takeaway**: ...`\n" +
+                "• Target 100-200 words unless the source is shorter\n" +
+                "• Output only the structured summary with no preamble$langInstruction",
+                "Summarize the following text in $langName:\n\n${truncateText(text, task, model)}"
             )
             "proofread" -> Pair(
-                "You are an expert proofreader. Correct all spelling, grammar, punctuation, and typographical mistakes in the text while strictly preserving the original meaning, tone, and paragraph structure.\n\n" +
+                "You are an expert proofreader. Fix spelling, grammar, punctuation, and typos while preserving meaning, tone, and paragraph structure.\n\n" +
                 "Rules:\n" +
-                "• Output ONLY the complete corrected text directly\n" +
-                "• Keep the overall length close to the original text\n" +
-                "• Preserve ALL paragraphs and details from start to end; do not summarize or omit sections\n" +
-                "• Do NOT output thinking tags (<think>...</think>) or internal monologue\n" +
-                "• Do NOT list errors or explain what you changed\n" +
-                "• Do NOT include introductory greetings or conversational preamble$langInstruction",
-                "Correct all mistakes in the text below. Output only the corrected text in $langName directly:\n\n${truncateText(text, task)}"
+                "• Output ONLY the corrected text directly\n" +
+                "• Keep all paragraphs and details intact; do not summarize or omit sections\n" +
+                "• Do not list edits or add commentary$langInstruction",
+                "Correct all mistakes in the text below. Output only the corrected text in $langName:\n\n${truncateText(text, task, model)}"
             )
             "rewrite" -> Pair(
-                "You are a professional writer. Rewrite the text to improve clarity, flow, vocabulary, and conciseness while strictly preserving all core facts, meaning, and paragraph structure.\n\n" +
+                "You are a professional editor. Rewrite the text to improve clarity, flow, and conciseness while preserving all facts, meaning, and paragraph structure.\n\n" +
                 "Rules:\n" +
                 "• Output ONLY the rewritten text directly\n" +
-                "• Keep the overall length close to the original text\n" +
-                "• Preserve ALL paragraphs and details from start to end; do not summarize or omit sections\n" +
-                "• Do NOT output thinking tags (<think>...</think>) or internal monologue\n" +
-                "• Do NOT explain your edits\n" +
-                "• Do NOT include introductory greetings or conversational preamble$langInstruction",
-                "Rewrite the following text for improved clarity and flow in $langName. Output only the rewritten text directly:\n\n${truncateText(text, task)}"
+                "• Keep all paragraphs and details intact; do not summarize or omit sections\n" +
+                "• Do not explain your edits or add preamble$langInstruction",
+                "Rewrite the following text for clarity and flow in $langName. Output only the rewritten text:\n\n${truncateText(text, task, model)}"
             )
             else -> return null
         }
@@ -119,15 +111,18 @@ class AiService @Inject constructor(
         return PromptBuilder.buildPrompt(model.promptFormat, systemPrompt, userPrompt, model)
     }
 
-    private fun truncateText(text: String, task: String): String {
+    private fun truncateText(text: String, task: String, model: ModelInfo? = null): String {
+        val isCompact = model?.ragPromptProfile == RagPromptProfile.COMPACT_SUB_1B
         val maxChars = when (task) {
-            "summarize" -> SUMMARY_MAX_INPUT_CHARS
-            "proofread" -> PROOFREAD_MAX_INPUT_CHARS
-            "rewrite" -> REWRITE_MAX_INPUT_CHARS
+            "summarize" -> if (isCompact) 2800 else SUMMARY_MAX_INPUT_CHARS
+            "proofread" -> if (isCompact) 5500 else PROOFREAD_MAX_INPUT_CHARS
+            "rewrite" -> if (isCompact) 5500 else REWRITE_MAX_INPUT_CHARS
             else -> SUMMARY_MAX_INPUT_CHARS
         }
         if (text.length <= maxChars) return text
-        return text.take(maxChars) + "\n\n[Text truncated for on-device processing at $maxChars characters]"
+        val sub = text.take(maxChars)
+        val boundary = sub.lastIndexOfAny(charArrayOf('\n', '.', '!', '?'))
+        return if (boundary > maxChars / 2) sub.substring(0, boundary + 1).trim() else sub.trim()
     }
 
     suspend fun summarize(text: String, language: String): String? {
@@ -166,9 +161,10 @@ class AiService @Inject constructor(
             val prompt = buildPrompt(text, language, "proofread") ?: return null
             val model = getActiveModel()
             Log.d(TAG, "Running proofread with ${model?.name ?: "unknown"} (lang=$language)")
+            val maxOut = if (model?.ragPromptProfile == RagPromptProfile.COMPACT_SUB_1B) 1280 else PROOFREAD_MAX_TOKENS
             val result = llamaCppService.generate(
                 prompt = prompt,
-                maxTokens = PROOFREAD_MAX_TOKENS,
+                maxTokens = maxOut,
                 applyThermalBudget = false
             )
             val processed = result?.let { AiOutputProcessor.processForTextTransform(it) }
@@ -191,9 +187,10 @@ class AiService @Inject constructor(
             val prompt = buildPrompt(text, language, "rewrite") ?: return null
             val model = getActiveModel()
             Log.d(TAG, "Running rewrite with ${model?.name ?: "unknown"} (lang=$language)")
+            val maxOut = if (model?.ragPromptProfile == RagPromptProfile.COMPACT_SUB_1B) 1280 else REWRITE_MAX_TOKENS
             val result = llamaCppService.generate(
                 prompt = prompt,
-                maxTokens = REWRITE_MAX_TOKENS,
+                maxTokens = maxOut,
                 applyThermalBudget = false
             )
             val processed = result?.let { AiOutputProcessor.processForTextTransform(it) }

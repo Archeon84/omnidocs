@@ -2044,12 +2044,20 @@ private fun MarkdownEditor(
 internal fun shouldBlockWebViewResourceRequest(
     scheme: String?,
     authority: String?,
-    allowedContentAuthority: String
+    allowedContentAuthority: String,
+    path: String? = null
 ): Boolean {
     val normalizedScheme = scheme?.trim()?.lowercase(java.util.Locale.ROOT) ?: return false
     return when (normalizedScheme) {
         "http", "https", "file", "ftp" -> true
-        "content" -> !authority.equals(allowedContentAuthority, ignoreCase = true)
+        "content" -> {
+            if (!authority.equals(allowedContentAuthority, ignoreCase = true)) return true
+            if (path == null) return false
+            val normalizedPath = path.replace('\\', '/')
+            if (normalizedPath.contains("..") || normalizedPath.contains('\u0000')) return true
+            // Only allow embedded note attachments; never allow WebView access to exports/ or shared_notes/
+            !normalizedPath.startsWith("/attachments/")
+        }
         else -> false
     }
 }
@@ -2059,7 +2067,7 @@ private fun interceptUnsafeWebViewRequest(
     allowedContentAuthority: String
 ): android.webkit.WebResourceResponse? {
     val url = request?.url ?: return null
-    if (shouldBlockWebViewResourceRequest(url.scheme, url.authority, allowedContentAuthority)) {
+    if (shouldBlockWebViewResourceRequest(url.scheme, url.authority, allowedContentAuthority, url.path)) {
         return android.webkit.WebResourceResponse(
             "text/plain",
             "UTF-8",

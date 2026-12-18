@@ -5,10 +5,9 @@ import android.content.Intent
 import androidx.core.content.FileProvider
 import com.omnidocs.app.data.local.entity.ActionItemEntity
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
-import java.util.TimeZone
+import java.time.Instant
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -19,9 +18,9 @@ import javax.inject.Singleton
 @Singleton
 class CalendarExportService @Inject constructor() {
 
-    private val icsDateFormat = SimpleDateFormat("yyyyMMdd'T'HHmmss'Z'", Locale.US).apply {
-        timeZone = TimeZone.getTimeZone("UTC")
-    }
+    private val icsDateFormatter: DateTimeFormatter = DateTimeFormatter
+        .ofPattern("yyyyMMdd'T'HHmmss'Z'")
+        .withZone(ZoneOffset.UTC)
 
     /**
      * Serializes a list of ActionItemEntity objects into a valid RFC 5545 iCalendar string.
@@ -30,7 +29,7 @@ class CalendarExportService @Inject constructor() {
         actionItems: List<ActionItemEntity>,
         calendarName: String = "OmniDocs Tasks & Deadlines"
     ): String {
-        val nowFormatted = icsDateFormat.format(Date())
+        val nowFormatted = icsDateFormatter.format(Instant.now())
 
         return buildString {
             appendLine("BEGIN:VCALENDAR")
@@ -43,8 +42,8 @@ class CalendarExportService @Inject constructor() {
             for (item in actionItems) {
                 // If the item has a due date, create a VEVENT or VTODO
                 val dueTimeMs = item.dueAt ?: (item.createdAt + 24 * 60 * 60 * 1000L)
-                val dtStartFormatted = icsDateFormat.format(Date(dueTimeMs))
-                val dtEndFormatted = icsDateFormat.format(Date(dueTimeMs + 60 * 60 * 1000L)) // 1 hour duration default
+                val dtStartFormatted = icsDateFormatter.format(Instant.ofEpochMilli(dueTimeMs))
+                val dtEndFormatted = icsDateFormatter.format(Instant.ofEpochMilli(dueTimeMs + 60 * 60 * 1000L)) // 1 hour duration default
 
                 val priorityVal = when (item.priority.lowercase()) {
                     "urgent" -> "1"
@@ -62,7 +61,7 @@ class CalendarExportService @Inject constructor() {
                 }
 
                 appendLine("BEGIN:VEVENT")
-                appendLine("UID:${item.id}@omnidocs.app")
+                appendLine("UID:${sanitizeIcsUid(item.id)}@omnidocs.app")
                 appendLine("DTSTAMP:$nowFormatted")
                 appendLine("DTSTART:$dtStartFormatted")
                 appendLine("DTEND:$dtEndFormatted")
@@ -106,6 +105,7 @@ class CalendarExportService @Inject constructor() {
         baseFilename: String = "omnidocs_tasks"
     ): Boolean {
         return try {
+            com.omnidocs.app.util.ExportCacheCleaner.pruneStaleExports(context)
             val exportDir = File(context.cacheDir, "exports")
             exportDir.mkdirs()
             val fileName = "${baseFilename}_${System.currentTimeMillis()}.ics"
@@ -138,14 +138,25 @@ class CalendarExportService @Inject constructor() {
     }
 
     /**
-     * Escapes special characters per RFC 5545: backslashes, semicolons, and commas.
+     * Escapes special characters per RFC 5545: backslashes, semicolons, commas,
+     * and all line terminators (CRLF, LF, and bare CR) to prevent property injection.
      */
-    private fun escapeIcsText(text: String): String {
+    internal fun escapeIcsText(text: String): String {
         return text
             .replace("\\", "\\\\")
             .replace(";", "\\;")
             .replace(",", "\\,")
             .replace("\r\n", "\\n")
+            .replace("\r", "\\n")
             .replace("\n", "\\n")
+    }
+
+    /**
+     * Strips control characters, CR/LF, and whitespace from UID values so an
+     * untrusted action item ID can never inject additional iCalendar properties.
+     */
+    internal fun sanitizeIcsUid(rawId: String): String {
+        val cleaned = rawId.replace(Regex("[^a-zA-Z0-9._-]"), "")
+        return cleaned.ifBlank { "task" }
     }
 }

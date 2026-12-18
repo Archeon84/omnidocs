@@ -25,7 +25,7 @@ object HtmlSanitizer {
         )
         .addAttributes(
             "p", "style", "class", "dir",
-            "div", "style", "class", "id", "contenteditable", "dir", "data-attachment-id",
+            "div", "style", "class", "dir", "data-attachment-id",
             "span", "style", "class", "data-attachment-id", "role", "tabindex", "dir",
             "blockquote", "style", "class", "dir",
             "code", "style", "class",
@@ -61,13 +61,57 @@ object HtmlSanitizer {
     private val PLAIN_TEXT_SAFELIST = Safelist.simpleText()
         .addTags("p", "br", "b", "strong", "i", "em", "u")
 
+    private val ALLOWED_CSS_PROPERTIES = setOf(
+        "color", "background-color", "text-align", "font-weight", "font-style",
+        "text-decoration", "font-size", "line-height", "margin", "margin-top",
+        "margin-bottom", "margin-left", "margin-right", "padding", "padding-left",
+        "padding-right", "padding-top", "padding-bottom", "border", "border-color",
+        "border-radius", "width", "max-width", "height", "display"
+    )
+
+    private val DANGEROUS_CSS_VALUE_REGEX = Regex(
+        """(?i)(url\s*\(|expression\s*\(|javascript:|vbscript:|@import|behavior\s*:|-moz-binding)"""
+    )
+
     /**
      * Sanitize HTML content for safe display in WebView.
-     * Removes all scripts, event handlers, and dangerous attributes.
+     * Removes all scripts, event handlers, DOM-clobbering IDs, and unsafe CSS directives.
      */
     fun sanitize(html: String?): String {
         if (html.isNullOrEmpty()) return ""
-        return Jsoup.clean(html, RICH_TEXT_SAFELIST)
+        val cleaned = Jsoup.clean(html, RICH_TEXT_SAFELIST)
+        return sanitizeInlineStyles(cleaned)
+    }
+
+    internal fun sanitizeInlineStyles(html: String): String {
+        if (!html.contains("style=", ignoreCase = true)) return html
+        val doc = Jsoup.parseBodyFragment(html)
+        doc.outputSettings().prettyPrint(false)
+        for (el in doc.select("[style]")) {
+            val rawStyle = el.attr("style")
+            val safeDecls = rawStyle.split(';')
+                .map { it.trim() }
+                .filter { it.contains(':') }
+                .mapNotNull { decl ->
+                    val idx = decl.indexOf(':')
+                    val prop = decl.substring(0, idx).trim().lowercase()
+                    val value = decl.substring(idx + 1).trim()
+                    if (prop in ALLOWED_CSS_PROPERTIES &&
+                        value.isNotEmpty() &&
+                        !DANGEROUS_CSS_VALUE_REGEX.containsMatchIn(value)
+                    ) {
+                        "$prop: $value"
+                    } else {
+                        null
+                    }
+                }
+            if (safeDecls.isEmpty()) {
+                el.removeAttr("style")
+            } else {
+                el.attr("style", safeDecls.joinToString("; "))
+            }
+        }
+        return doc.body().html()
     }
 
     /**

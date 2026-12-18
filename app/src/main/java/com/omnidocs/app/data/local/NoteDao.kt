@@ -87,4 +87,7 @@ interface NoteDao {
 
     @Query("SELECT id FROM notes WHERE isDeleted = 1 AND isSynced = 1 AND deletedAt < :cutoff")
     suspend fun getPurgeableNoteIds(cutoff: Long): List<String>
+
+    @Query("SELECT MAX(updatedAt) FROM notes WHERE isDeleted = 0")
+    suspend fun getMaxUpdatedAtSync(): Long?
 }

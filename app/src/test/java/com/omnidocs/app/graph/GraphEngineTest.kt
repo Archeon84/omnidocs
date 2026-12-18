@@ -48,6 +48,13 @@ class GraphEngineTest {
             insertedLinks.removeAll { it.createdBy == "rule" }
         }
         override suspend fun getAllLinksSync(): List<NoteLinkEntity> = insertedLinks.toList()
+        override suspend fun updateLinkConfidence(id: String, confidence: Float) {
+            for (i in insertedLinks.indices) {
+                if (insertedLinks[i].id == id) {
+                    insertedLinks[i] = insertedLinks[i].copy(confidence = confidence)
+                }
+            }
+        }
     }
 
     @Before

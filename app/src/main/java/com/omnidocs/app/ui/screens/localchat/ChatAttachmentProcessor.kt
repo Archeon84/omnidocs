@@ -66,8 +66,14 @@ class ChatAttachmentProcessor @Inject constructor(
      */
     suspend fun copyAttachmentToInternalStorage(context: Context, sourceUri: Uri, originalFileName: String): File =
         withContext(Dispatchers.IO) {
+            if (!com.omnidocs.app.security.IncomingUriValidator.isSafeIncomingShareUri(context, sourceUri)) {
+                throw SecurityException("Blocked unsafe attachment URI")
+            }
             val dir = File(context.filesDir, "chat_attachments").apply { mkdirs() }
-            val cleanName = originalFileName.replace("[^a-zA-Z0-9._-]".toRegex(), "_")
+            val cleanName = originalFileName
+                .replace("..", "_")
+                .replace("[^a-zA-Z0-9._-]".toRegex(), "_")
+                .ifBlank { "attachment" }
             val destFile = File(dir, "${UUID.randomUUID()}_$cleanName")
             try {
                 context.contentResolver.openInputStream(sourceUri)?.use { input ->

@@ -108,19 +108,28 @@ class EmbeddingService @Inject constructor(
         val liveIds = mutableSetOf<String>()
 
         val entities = mutableListOf<EmbeddingEntity>()
+        var hadModelMismatch = false
         for ((index, segment) in segments.withIndex()) {
-            val id = "note:$noteId:$index:$resolvedModel"
-            liveIds.add(id)
+            val expectedId = "note:$noteId:$index:$resolvedModel"
             val hash = segment.content.hashCode().toString()
-            if (existing[id] == hash) continue // unchanged passage: keep stored vector
-            val (vector, _) = embedInternal(segment.content, isQuery = false)
+            if (existing[expectedId] == hash) {
+                liveIds.add(expectedId)
+                continue // unchanged passage: keep stored vector
+            }
+            val (vector, usedModelName) = embedInternal(segment.content, isQuery = false)
+            if (usedModelName != resolvedModel) {
+                hadModelMismatch = true
+                Log.w(TAG, "embedAndStoreNotePassages: caller assumed $resolvedModel but vector is $usedModelName; tagging truthfully")
+            }
+            val actualId = "note:$noteId:$index:$usedModelName"
+            liveIds.add(actualId)
             entities.add(
                 EmbeddingEntity(
-                    id = id,
+                    id = actualId,
                     sourceType = "note",
                     sourceId = noteId,
                     chunkHash = hash,
-                    modelName = resolvedModel,
+                    modelName = usedModelName,
                     embeddingVector = serializeVector(vector),
                     createdAt = System.currentTimeMillis(),
                     chunkText = segment.content,
@@ -135,7 +144,11 @@ class EmbeddingService @Inject constructor(
         if (entities.isNotEmpty()) {
             embeddingDao.insertEmbeddings(entities)
         }
-        val staleIds = existing.keys.filter { it !in liveIds }
+        val staleIds = if (!hadModelMismatch) {
+            existing.keys.filter { it !in liveIds }
+        } else {
+            emptyList()
+        }
         // Purge legacy full-text rows ("note:<id>:<model>"): superseded by
         // passages now that replacements exist, and never invalidated on edit
         // — they rank notes on content the note no longer has.
@@ -258,11 +271,10 @@ class EmbeddingService @Inject constructor(
 
         val modelPath = modelDownloadManager.getModelPath(model)
         Log.d(TAG, "embedInternal: loading model from $modelPath")
-        val loaded = embeddingEngine.isLoaded() || run {
-            nativeMemoryManager.acquireSlot(
-                NativeModelSlot.EMBEDDINGS,
-                NativeMemoryManager.OWNER_EMBEDDINGS
-            )
+        val loaded = embeddingEngine.isLoaded() || nativeMemoryManager.withSlot(
+            NativeModelSlot.EMBEDDINGS,
+            NativeMemoryManager.OWNER_EMBEDDINGS
+        ) {
             embeddingEngine.load(modelPath)
         }
         if (!loaded) {

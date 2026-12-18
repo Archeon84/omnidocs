@@ -23,4 +23,7 @@ interface EntityMentionDao {
 
     @Query("DELETE FROM entity_mentions WHERE noteId = :noteId")
     suspend fun deleteMentionsByNoteId(noteId: String)
+
+    @Query("SELECT DISTINCT noteId FROM entity_mentions WHERE entityId IN (:entityIds)")
+    suspend fun getNoteIdsForEntitiesSync(entityIds: List<String>): List<String>
 }

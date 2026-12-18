@@ -41,7 +41,16 @@ private val ALLOWED_DOWNLOAD_HOSTS = setOf(
 private val ALLOWED_DOWNLOAD_HOST_SUFFIXES = setOf(
     ".githubusercontent.com",
     ".xethub.hf.co",
+    ".cdn.hf.co",
+    ".cdn-lfs.hf.co",
+    ".cdn-lfs.huggingface.co",
 )
+
+/** Prompt/RAG budgeting profile tailored to a model's parameter scale. */
+enum class RagPromptProfile {
+    STANDARD,
+    COMPACT_SUB_1B
+}
 
 data class ModelInfo(
     val id: String,
@@ -57,7 +66,19 @@ data class ModelInfo(
     /** True for reasoning models that emit <think> blocks unless told otherwise. */
     val isThinkingModel: Boolean = false,
     /** Minimum recommended RAM in GB to prevent Low Memory Killer (LMK) kills. */
-    val minRamGb: Int = 4
+    val minRamGb: Int = 4,
+    /** Preferred context window cap in tokens for speed and quality on mobile. */
+    val preferredMaxContextTokens: Int? = null,
+    /** Default temperature when caller does not specify one. */
+    val recommendedTemperature: Float? = null,
+    /** Default top-P when caller does not specify one. */
+    val recommendedTopP: Float? = null,
+    /** Default top-K when caller does not specify one. */
+    val recommendedTopK: Int? = null,
+    /** Mild repetition penalty to curb small-model phrase looping. */
+    val repetitionPenalty: Float? = null,
+    /** RAG chunk/prompt sizing profile for this model. */
+    val ragPromptProfile: RagPromptProfile = RagPromptProfile.STANDARD
 )
 
 @Singleton
@@ -79,7 +100,7 @@ class ModelDownloadManager @Inject constructor(
      * Validate that a URL uses HTTPS and its hostname is in the allowed list.
      * Prevents SSRF attacks and cleartext MITM via malicious redirects.
      */
-    private fun validateDownloadUrl(url: URL): Boolean {
+    internal fun validateDownloadUrl(url: URL): Boolean {
         if (!url.protocol.equals("https", ignoreCase = true)) {
             return false
         }
@@ -131,16 +152,23 @@ class ModelDownloadManager @Inject constructor(
 
     val availableModels = listOf(
         ModelInfo(
-            id = "qwen_2_5_0_5b",
-            name = "Qwen 2.5 0.5B (Ultra-Light)",
-            description = "High-efficiency sub-1B model for budget devices (<4GB RAM). Fast summarization, multilingual, minimal battery drain.",
-            size = "~546 MB",
-            downloadUrl = "https://huggingface.co/litert-community/Qwen2.5-0.5B-Instruct/resolve/main/Qwen2.5-0.5B-Instruct_multi-prefill-seq_q8_ekv1280.task",
-            fileName = "Qwen2.5-0.5B-Instruct_multi-prefill-seq_q8_ekv1280.task",
-            sha256 = "e608953f169aeb1bd7b9155fec2559825e08453fc209b84eda3a781ed0452fd2",
+            id = DeviceCapabilityManager.DEFAULT_LOW_RAM_MODEL_ID,
+            name = "NoteFlow Qwen 3.5 0.8B (RAG · Ultra-Light)",
+            description = "RAG-tuned Qwen 3.5 0.8B (.litertlm) optimized for grounded Q&A, citation accuracy, and fast summaries on 3GB+ RAM devices.",
+            size = "~754 MB",
+            downloadUrl = "https://huggingface.co/alya84/noteflow-qwen3.5-0.8b-litertlm/resolve/main/noteflow-qwen3.5-0.8b-rag-v4.litertlm",
+            fileName = "noteflow-qwen3.5-0.8b-rag-v4.litertlm",
+            sha256 = "a44861697ebaa8bc5f725f08d52c99b556080ae7065dc4889ad496c9d93293fd",
             promptFormat = PromptFormat.CHATML,
             addBos = false,
-            minRamGb = 3
+            isThinkingModel = true,
+            minRamGb = 3,
+            preferredMaxContextTokens = 4096,
+            recommendedTemperature = 0.2f,
+            recommendedTopP = 0.85f,
+            recommendedTopK = 20,
+            repetitionPenalty = 1.08f,
+            ragPromptProfile = RagPromptProfile.COMPACT_SUB_1B
         ),
         ModelInfo(
             id = "gemma_4_e2b",
@@ -611,8 +639,15 @@ class ModelDownloadManager @Inject constructor(
                     }
                 }
 
-                // Verify checksum if provided
+                // Verify checksum: always required in release builds (no unverified TOFU extraction)
                 val actualSha256 = digest.digest().joinToString("") { "%02x".format(it) }
+                val isDebugBuild = (context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+                if (!isChecksumPolicySatisfied(model.sha256, isDebugBuild)) {
+                    Log.e(TAG, "Refusing to extract unpinned STT model '${model.id}' without SHA-256 in release build")
+                    tmpFile.delete()
+                    _sttDownloadState.value = DownloadState.Error(model.id, "Model integrity checksum missing")
+                    return@withContext
+                }
                 if (model.sha256 != null) {
                     if (!actualSha256.equals(model.sha256, ignoreCase = true)) {
                         Log.e(TAG, "STT checksum mismatch! Expected: ${model.sha256}, Got: $actualSha256")
@@ -638,7 +673,7 @@ class ModelDownloadManager @Inject constructor(
                 }
 
                 if (extractedDir.exists()) {
-                    saveSttChecksum(model)
+                    saveSttChecksum(model, actualSha256)
                 }
 
                 _sttDownloadState.value = DownloadState.Completed(model.id)
@@ -688,8 +723,8 @@ class ModelDownloadManager @Inject constructor(
         return File(modelsDir, "${model.id}.stt.sha256")
     }
 
-    private fun saveSttChecksum(model: SttModelInfo) {
-        getSttChecksumFile(model).writeText(model.sha256 ?: "no-checksum")
+    private fun saveSttChecksum(model: SttModelInfo, actualSha256: String) {
+        getSttChecksumFile(model).writeText(model.sha256 ?: actualSha256)
     }
 
     private fun deleteSttChecksum(model: SttModelInfo) {
@@ -741,15 +776,19 @@ class ModelDownloadManager @Inject constructor(
                     false
                 } else {
                     val savedChecksum = loadChecksum(file)
-                    val referenceChecksum = savedChecksum ?: model.sha256
+                    val referenceChecksum = model.sha256 ?: savedChecksum
                     if (referenceChecksum != null) {
                         val actualSha256 = calculateSha256(file)
                         actualSha256.equals(referenceChecksum, ignoreCase = true)
                     } else {
-                        // No checksum available at all — compute and save, trust first encounter
-                        val actualSha256 = calculateSha256(file)
-                        saveChecksum(file, actualSha256)
-                        true
+                        val isDebugBuild = (context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+                        if (!isDebugBuild) {
+                            false
+                        } else {
+                            val actualSha256 = calculateSha256(file)
+                            saveChecksum(file, actualSha256)
+                            true
+                        }
                     }
                 }
             }
@@ -818,6 +857,15 @@ class ModelDownloadManager @Inject constructor(
 
     private fun deleteChecksum(modelFile: File) {
         getChecksumFile(modelFile).delete()
+    }
+
+    companion object {
+        /**
+         * Release builds must fail closed if a downloadable model/archive has no pinned SHA-256.
+         */
+        internal fun isChecksumPolicySatisfied(expectedSha256: String?, isDebugBuild: Boolean): Boolean {
+            return !expectedSha256.isNullOrBlank() || isDebugBuild
+        }
     }
 
 }

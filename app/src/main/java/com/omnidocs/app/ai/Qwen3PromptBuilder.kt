@@ -9,7 +9,8 @@ object Qwen3PromptBuilder {
     fun buildTranslatePrompt(
         text: String,
         targetLang: String,
-        format: PromptFormat = PromptFormat.CHATML
+        format: PromptFormat = PromptFormat.CHATML,
+        model: ModelInfo? = null
     ): String {
         val langName = when (targetLang) {
             "en" -> "English"
@@ -71,6 +72,6 @@ object Qwen3PromptBuilder {
         }
         val systemPrompt = "You are a professional translator. Translate the text accurately to $langName. Preserve the original meaning and tone. Output only the translation, nothing else."
         val userPrompt = "Translate the following text to $langName:\n\n$text"
-        return PromptBuilder.buildPrompt(format, systemPrompt, userPrompt)
+        return PromptBuilder.buildPrompt(format, systemPrompt, userPrompt, model)
     }
 }

@@ -104,8 +104,18 @@ object OmniNotificationManager {
         )
     }
 
+    internal fun isAppLockEnabled(context: Context): Boolean {
+        return try {
+            context.getSharedPreferences("security_prefs", Context.MODE_PRIVATE)
+                .getBoolean("app_lock_enabled", false)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     /**
      * Post an actionable completion notification when a background agent pipeline finishes.
+     * Redacts note titles and summaries when App Lock is enabled.
      */
     fun postAgentCompletedNotification(
         context: Context,
@@ -114,9 +124,10 @@ object OmniNotificationManager {
         content: String,
         noteId: String? = null
     ) {
+        val isLocked = isAppLockEnabled(context)
         val tapIntent = Intent(context, MainActivity::class.java).apply {
             action = Intent.ACTION_VIEW
-            if (!noteId.isNullOrBlank()) {
+            if (!isLocked && !noteId.isNullOrBlank()) {
                 data = Uri.parse("omnidocs://note/$noteId")
             } else {
                 data = Uri.parse("omnidocs://quick_action/home")
@@ -131,23 +142,29 @@ object OmniNotificationManager {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val notification = NotificationCompat.Builder(context, CHANNEL_AGENT_COMPLETED)
-            .setContentTitle(title)
-            .setContentText(content)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(content))
+        val displayTitle = if (isLocked) "OmniDocs" else title
+        val displayContent = if (isLocked) "Processing complete • Unlock to view" else content
+
+        val builder = NotificationCompat.Builder(context, CHANNEL_AGENT_COMPLETED)
+            .setContentTitle(displayTitle)
+            .setContentText(displayContent)
             .setSmallIcon(R.drawable.ic_widget_ai)
             .setAutoCancel(true)
             .setContentIntent(pendingIntent)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
             .setCategory(NotificationCompat.CATEGORY_STATUS)
-            .build()
+        if (!isLocked) {
+            builder.setStyle(NotificationCompat.BigTextStyle().bigText(displayContent))
+        }
 
         val manager = context.getSystemService(NotificationManager::class.java)
-        manager?.notify(notificationId, notification)
+        manager?.notify(notificationId, builder.build())
     }
 
     /**
      * Post a task reminder notification with interactive "Mark as Done" action directly in the shade.
+     * Redacts task/note details and omits direct mutation actions when App Lock is enabled.
      */
     fun postTaskReminderNotification(
         context: Context,
@@ -156,12 +173,13 @@ object OmniNotificationManager {
         noteId: String?,
         noteTitle: String?
     ) {
+        val isLocked = isAppLockEnabled(context)
         val notificationId = NOTIFICATION_ID_REMINDER_BASE + (taskId.hashCode() and 0x7FFF)
 
-        // Tap content intent -> Open note
+        // Tap content intent -> Open note (or tasks list when locked)
         val tapIntent = Intent(context, MainActivity::class.java).apply {
             action = Intent.ACTION_VIEW
-            if (!noteId.isNullOrBlank()) {
+            if (!isLocked && !noteId.isNullOrBlank()) {
                 data = Uri.parse("omnidocs://note/$noteId")
             } else {
                 data = Uri.parse("omnidocs://quick_action/tasks")
@@ -175,38 +193,45 @@ object OmniNotificationManager {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        // Action: Mark as Done without opening app
-        val doneIntent = Intent(context, TaskActionReceiver::class.java).apply {
-            action = TaskActionReceiver.ACTION_MARK_DONE
-            putExtra(TaskActionReceiver.EXTRA_TASK_ID, taskId)
-            putExtra(TaskActionReceiver.EXTRA_NOTIFICATION_ID, notificationId)
+        val displayTitle = if (isLocked) "OmniDocs Reminder" else "Task Due: $taskTitle"
+        val bodyText = when {
+            isLocked -> "Task due • Unlock to view"
+            !noteTitle.isNullOrBlank() -> "From note: $noteTitle"
+            else -> "OmniDocs Action Item"
         }
-        val donePendingIntent = PendingIntent.getBroadcast(
-            context,
-            notificationId,
-            doneIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
 
-        val bodyText = if (!noteTitle.isNullOrBlank()) "From note: $noteTitle" else "OmniDocs Action Item"
-
-        val notification = NotificationCompat.Builder(context, CHANNEL_REMINDERS)
-            .setContentTitle("Task Due: $taskTitle")
+        val builder = NotificationCompat.Builder(context, CHANNEL_REMINDERS)
+            .setContentTitle(displayTitle)
             .setContentText(bodyText)
             .setSmallIcon(R.drawable.ic_notification_check)
             .setAutoCancel(true)
             .setContentIntent(tapPendingIntent)
-            .addAction(
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_REMINDER)
+
+        // Only attach direct "Mark as Done" mutation when App Lock is disabled
+        if (!isLocked) {
+            val doneIntent = Intent(context, TaskActionReceiver::class.java).apply {
+                action = TaskActionReceiver.ACTION_MARK_DONE
+                putExtra(TaskActionReceiver.EXTRA_TASK_ID, taskId)
+                putExtra(TaskActionReceiver.EXTRA_NOTIFICATION_ID, notificationId)
+            }
+            val donePendingIntent = PendingIntent.getBroadcast(
+                context,
+                notificationId,
+                doneIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            builder.addAction(
                 R.drawable.ic_notification_check,
                 "Mark as Done",
                 donePendingIntent
             )
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .setCategory(NotificationCompat.CATEGORY_REMINDER)
-            .build()
+        }
 
         val manager = context.getSystemService(NotificationManager::class.java)
-        manager?.notify(notificationId, notification)
+        manager?.notify(notificationId, builder.build())
     }
 
     /**

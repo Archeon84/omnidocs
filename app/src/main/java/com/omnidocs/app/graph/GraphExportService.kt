@@ -163,6 +163,7 @@ class GraphExportService @Inject constructor() {
         baseName: String = "omnidocs_knowledge_graph"
     ): Boolean {
         return try {
+            com.omnidocs.app.util.ExportCacheCleaner.pruneStaleExports(context)
             val exportDir = File(context.cacheDir, "exports")
             exportDir.mkdirs()
             val fileName = "${baseName}_${System.currentTimeMillis()}.${format.extension}"

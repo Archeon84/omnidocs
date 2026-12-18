@@ -31,6 +31,12 @@ android {
             useSupportLibrary = true
         }
 
+        val releaseCertSha256 = (System.getenv("RELEASE_CERT_SHA256")
+            ?: project.findProperty("RELEASE_CERT_SHA256")?.toString()
+            ?: "")
+            .replace("\"", "")
+        buildConfigField("String", "RELEASE_CERT_SHA256", "\"$releaseCertSha256\"")
+
         ndk {
             // Build for 64-bit ARM (target devices) and x86_64 (emulators / CI)
             abiFilters += listOf("arm64-v8a", "x86_64")
@@ -89,6 +95,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     externalNativeBuild {

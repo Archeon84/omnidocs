@@ -13,10 +13,25 @@ import javax.inject.Singleton
 private const val TAG = "AutoTagger"
 
 @Singleton
-class AutoTagger @Inject constructor(
+class AutoTagger private constructor(
     private val llamaCppService: LlamaCppService,
-    private val repository: NotesRepository
+    private val repository: NotesRepository,
+    private val modelPreferences: ModelPreferences?,
+    private val modelDownloadManager: ModelDownloadManager?,
+    @Suppress("UNUSED_PARAMETER") marker: Unit?
 ) {
+    @Inject
+    constructor(
+        llamaCppService: LlamaCppService,
+        repository: NotesRepository,
+        modelPreferences: ModelPreferences,
+        modelDownloadManager: ModelDownloadManager
+    ) : this(llamaCppService, repository, modelPreferences, modelDownloadManager, null)
+
+    constructor(
+        llamaCppService: LlamaCppService,
+        repository: NotesRepository
+    ) : this(llamaCppService, repository, null, null, null)
     // Fire-and-forget scope for post-save auto-tagging. Outlives the ViewModel so
     // navigation doesn't cancel the slow offline-LLM call.
     private val taggingScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -42,17 +57,26 @@ class AutoTagger @Inject constructor(
 
         return try {
             val plainText = android.text.Html.fromHtml(content, android.text.Html.FROM_HTML_MODE_LEGACY).toString()
-            val truncated = plainText.take(500)
+            val truncated = plainText.take(600)
 
-            val prompt = """Analyze this note and generate 2-5 relevant tags.
-Return ONLY a JSON array of lowercase strings, nothing else.
-Example: ["programming", "tutorial", "javascript"]
+            val systemPrompt = "You are a note tagging assistant. Analyze the note and generate 2-5 concise lowercase tags. " +
+                "Return ONLY a JSON array of lowercase strings (e.g., [\"programming\", \"tutorial\"]), nothing else."
+            val userPrompt = "Title: $title\nContent: $truncated"
 
-Title: $title
-Content: $truncated"""
+            val activeModel = if (modelPreferences != null && modelDownloadManager != null) {
+                resolveActiveModel(modelPreferences, modelDownloadManager)
+            } else {
+                null
+            }
+            val prompt = if (activeModel != null) {
+                PromptBuilder.buildPrompt(activeModel.promptFormat, systemPrompt, userPrompt, activeModel)
+            } else {
+                "$systemPrompt\n\n$userPrompt"
+            }
 
             val result = llamaCppService.generate(prompt, maxTokens = 100) ?: return "[]"
-            val tags = parseTags(result)
+            val cleaned = AiOutputProcessor.process(result)
+            val tags = parseTags(cleaned)
             Log.d(TAG, "Generated ${tags.size} tags")
             org.json.JSONArray(tags).toString()
         } catch (e: Exception) {

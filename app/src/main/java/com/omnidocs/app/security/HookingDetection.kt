@@ -23,18 +23,32 @@ object HookingDetection {
     }
 
     /**
-     * Checks default Frida server listening port (27042).
+     * Checks default Frida server listening port (27042) off the calling thread
+     * so invoking HookingDetection on the Android Main Thread never fails silently
+     * with NetworkOnMainThreadException.
      */
     private fun detectFridaServerPort(): Boolean {
-        return try {
-            Socket().use { socket ->
-                socket.connect(InetSocketAddress("127.0.0.1", 27042), 100)
-                Log.w(TAG, "Frida server detected on port 27042")
-                true
+        var detected = false
+        val probe = Thread({
+            detected = try {
+                Socket().use { socket ->
+                    socket.connect(InetSocketAddress("127.0.0.1", 27042), 100)
+                    Log.w(TAG, "Frida server detected on port 27042")
+                    true
+                }
+            } catch (_: Exception) {
+                false
             }
-        } catch (_: Exception) {
-            false
+        }, "FridaPortProbe").apply {
+            isDaemon = true
+            start()
         }
+        try {
+            probe.join(150)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+        return detected
     }
 
     /**

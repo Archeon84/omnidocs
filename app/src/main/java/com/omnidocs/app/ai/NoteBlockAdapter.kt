@@ -26,23 +26,24 @@ data class SourceSegment(
  * Upgrades chunking from naive double-newline splitting to semantic Markdown-aware chunking:
  * - Respects Markdown headers (#, ##, ###) as semantic topic boundaries.
  * - Merges short consecutive paragraphs and contiguous list items into unified [SourceSegment]s
- *   up to [MAX_CHUNK_TOKENS] (default 512 tokens / ~2,000 chars).
+ *   up to [MAX_CHUNK_TOKENS] (384 tokens / ~1,536 chars) for sharp dense retrieval and
+ *   compact sub-1B RAG context efficiency.
  * - Prevents list items separated by \n\n (e.g. 40 dates) from being fragmented into isolated pieces.
  */
 @Singleton
 class NoteBlockAdapter @Inject constructor() {
 
     companion object {
-        const val MAX_CHUNK_TOKENS = 512
+        const val MAX_CHUNK_TOKENS = 384
         const val CHARS_PER_TOKEN_ESTIMATE = 4 // ~4 characters per token heuristic
-        const val MAX_CHUNK_CHARS = MAX_CHUNK_TOKENS * CHARS_PER_TOKEN_ESTIMATE // 2048 chars
+        const val MAX_CHUNK_CHARS = MAX_CHUNK_TOKENS * CHARS_PER_TOKEN_ESTIMATE // 1536 chars
 
         /**
          * Overlap carried across SIZE-driven chunk splits so a topic line at
          * the boundary is embedded with context on both sides. Header splits
          * stay hard boundaries (no carry): a new header is a new topic.
          */
-        const val CHUNK_OVERLAP_CHARS = 256
+        const val CHUNK_OVERLAP_CHARS = 192
 
         private val HEADER_REGEX = Regex("""^(#{1,6})\s+(.+)$""")
         private val LIST_ITEM_REGEX = Regex("""^\s*([-*+•]|\d+[.)]|\[[ xX]])\s+""")
@@ -202,7 +203,7 @@ class NoteBlockAdapter @Inject constructor() {
     fun expandToParentContext(
         segment: SourceSegment,
         fullText: String,
-        maxChars: Int = 2400
+        maxChars: Int = 1800
     ): String {
         if (fullText.isBlank() || segment.content.length >= maxChars) {
             return segment.content

@@ -31,9 +31,21 @@ object Tokenizer {
         "because", "about", "also", "like", "over", "one", "two", "am", "up", "us", "go"
     )
 
-    private val CJK_TERM_REGEX = Regex("[\u4E00-\u9FFF\u3040-\u30FF\uAC00-\uD7AF]")
+    private fun isCjkCode(code: Int): Boolean =
+        code in 0x4E00..0x9FFF || code in 0x3040..0x30FF || code in 0xAC00..0xD7AF
 
-    fun isCjk(text: String): Boolean = CJK_TERM_REGEX.containsMatchIn(text)
+    private fun isAsciiWordChar(c: Char): Boolean =
+        c in 'a'..'z' || c in 'A'..'Z' || c in '0'..'9' || c == '_'
+
+    private fun isVowel(c: Char): Boolean =
+        c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u'
+
+    fun isCjk(text: String): Boolean {
+        for (i in 0 until text.length) {
+            if (isCjkCode(text[i].code)) return true
+        }
+        return false
+    }
 
     fun isStopWord(term: String): Boolean = term.lowercase() in STOP_WORDS
 
@@ -69,7 +81,7 @@ object Tokenizer {
         }
         // Trailing -y after a consonant (economy → econom); guarded so
         // short words ("day") and vowel endings ("boy") survive.
-        if (w.length > 5 && w.endsWith("y") && w[w.length - 2] !in "aeiou") {
+        if (w.length > 5 && w.endsWith("y") && !isVowel(w[w.length - 2])) {
             w = w.dropLast(1)
         }
         return w
@@ -82,32 +94,88 @@ object Tokenizer {
      * Folding is symmetric (docs and queries alike), so it can only add matches.
      */
     fun tokenize(text: String): List<String> {
-        val tokens = mutableListOf<String>()
-        val cleaned = text.lowercase()
+        val len = text.length
+        if (len == 0) return emptyList()
 
-        // 1. Extract space-separated Latin/alphanumeric words (preserves 2-letter tokens like "ai", "ml", "ui", "db")
-        val latinWords = cleaned.replace(Regex("[^a-z0-9\\s]"), " ")
-            .split(Regex("\\s+"))
-            .filter { it.length >= 2 && it !in STOP_WORDS }
-            .map { stemTerm(it) }
-            .filter { it.length >= 2 && it !in STOP_WORDS }
-        tokens.addAll(latinWords)
+        val tokens = ArrayList<String>(minOf(len / 5 + 4, 256))
+        var cjkChars: StringBuilder? = null
+        var wordStart = -1
+        var hasUpperInWord = false
+        var wordBuf: StringBuilder? = null
 
-        // 2. Extract CJK unigrams and bigrams for Chinese, Japanese, and Korean
-        val cjkChars = StringBuilder()
-        for (char in cleaned) {
-            val code = char.code
-            val isCjk = code in 0x4E00..0x9FFF || code in 0x3040..0x30FF || code in 0xAC00..0xD7AF
-            if (isCjk) {
-                tokens.add(char.toString())
-                cjkChars.append(char)
+        var i = 0
+        while (i < len) {
+            val ch = text[i]
+            val code = ch.code
+            if (code >= 128 && isCjkCode(code)) {
+                if (cjkChars == null) cjkChars = StringBuilder()
+                cjkChars.append(ch)
+            }
+            val lc = if (ch in 'a'..'z' || ch in '0'..'9') {
+                ch
+            } else if (ch in 'A'..'Z') {
+                (code + 32).toChar()
+            } else if (code >= 128) {
+                val lower = ch.lowercaseChar()
+                if (lower in 'a'..'z' || lower in '0'..'9') lower else '\u0000'
+            } else {
+                '\u0000'
+            }
+
+            if (lc != '\u0000') {
+                if (wordStart < 0) {
+                    wordStart = i
+                    hasUpperInWord = (lc != ch)
+                    if (hasUpperInWord) {
+                        if (wordBuf == null) wordBuf = StringBuilder(24)
+                        wordBuf.setLength(0)
+                        wordBuf.append(lc)
+                    }
+                } else if (hasUpperInWord) {
+                    wordBuf!!.append(lc)
+                } else if (lc != ch) {
+                    hasUpperInWord = true
+                    if (wordBuf == null) wordBuf = StringBuilder(24)
+                    wordBuf.setLength(0)
+                    wordBuf.append(text, wordStart, i)
+                    wordBuf.append(lc)
+                }
+            } else if (wordStart >= 0) {
+                if (i - wordStart >= 2) {
+                    val word = if (hasUpperInWord) wordBuf!!.toString() else text.substring(wordStart, i)
+                    if (word !in STOP_WORDS) {
+                        val stemmed = stemTerm(word)
+                        if (stemmed.length >= 2 && stemmed !in STOP_WORDS) {
+                            tokens.add(stemmed)
+                        }
+                    }
+                }
+                wordStart = -1
+                hasUpperInWord = false
+            }
+            i++
+        }
+
+        if (wordStart >= 0 && len - wordStart >= 2) {
+            val word = if (hasUpperInWord) wordBuf!!.toString() else text.substring(wordStart, len)
+            if (word !in STOP_WORDS) {
+                val stemmed = stemTerm(word)
+                if (stemmed.length >= 2 && stemmed !in STOP_WORDS) {
+                    tokens.add(stemmed)
+                }
             }
         }
 
-        // CJK Bigrams
-        if (cjkChars.length >= 2) {
-            for (i in 0 until cjkChars.length - 1) {
-                tokens.add(cjkChars.substring(i, i + 2))
+        // CJK unigrams and bigrams
+        if (cjkChars != null) {
+            val cjkLen = cjkChars.length
+            for (k in 0 until cjkLen) {
+                tokens.add(cjkChars[k].toString())
+            }
+            if (cjkLen >= 2) {
+                for (k in 0 until cjkLen - 1) {
+                    tokens.add(cjkChars.substring(k, k + 2))
+                }
             }
         }
 
@@ -122,11 +190,43 @@ object Tokenizer {
      * from [tokenize] (which folds).
      */
     fun normalizeForMatch(lowerText: String): String {
-        return Regex("[a-z0-9]+").replace(lowerText) { m ->
-            val w = m.value
-            if (w.length > 2) stemTerm(w) else w
+        val len = lowerText.length
+        if (len <= 2) return lowerText
+
+        var sb: StringBuilder? = null
+        var lastCopied = 0
+        var i = 0
+        while (i < len) {
+            val c = lowerText[i]
+            if (c in 'a'..'z' || c in '0'..'9') {
+                val start = i
+                i++
+                while (i < len) {
+                    val c2 = lowerText[i]
+                    if (c2 in 'a'..'z' || c2 in '0'..'9') i++ else break
+                }
+                if (i - start > 2) {
+                    val word = lowerText.substring(start, i)
+                    val stemmed = stemTerm(word)
+                    if (stemmed != word) {
+                        if (sb == null) sb = StringBuilder(len)
+                        sb.append(lowerText, lastCopied, start)
+                        sb.append(stemmed)
+                        lastCopied = i
+                    }
+                }
+            } else {
+                i++
+            }
         }
+
+        if (sb == null) return lowerText
+        if (lastCopied < len) {
+            sb.append(lowerText, lastCopied, len)
+        }
+        return sb.toString()
     }
+
     /**
      * Check whether [term] occurs in [text] (both assumed lowercase).
      * Latin terms use word boundaries ("cat" no longer matches "category");
@@ -138,10 +238,32 @@ object Tokenizer {
      * never match their stem ("econom").
      */
     fun matchesToken(term: String, text: String): Boolean {
-        return if (CJK_TERM_REGEX.containsMatchIn(term)) {
-            text.contains(term)
-        } else {
-            Regex("""\b${Regex.escape(term)}\b""").containsMatchIn(text)
+        if (term.isEmpty()) return Regex("""\b\b""").containsMatchIn(text)
+        if (isCjk(term)) return text.contains(term)
+
+        var allWordChars = true
+        for (i in 0 until term.length) {
+            if (!isAsciiWordChar(term[i])) {
+                allWordChars = false
+                break
+            }
         }
+        if (!allWordChars) {
+            return Regex("""\b${Regex.escape(term)}\b""").containsMatchIn(text)
+        }
+
+        val termLen = term.length
+        val textLen = text.length
+        if (termLen > textLen) return false
+
+        var idx = text.indexOf(term)
+        while (idx >= 0) {
+            val leftOk = idx == 0 || !isAsciiWordChar(text[idx - 1])
+            val end = idx + termLen
+            val rightOk = end == textLen || !isAsciiWordChar(text[end])
+            if (leftOk && rightOk) return true
+            idx = text.indexOf(term, idx + 1)
+        }
+        return false
     }
 }

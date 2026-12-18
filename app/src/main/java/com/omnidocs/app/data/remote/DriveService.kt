@@ -9,6 +9,7 @@ import com.omnidocs.app.data.local.NoteDao
 import com.omnidocs.app.data.local.entity.NoteEntity
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -418,11 +419,20 @@ class DriveService @Inject constructor(
                 .remove(KEY_DRIVE_SIGNED_IN)
                 .apply()
         } catch (_: Exception) {}
-        if (!tokenToClear.isNullOrBlank()) {
+        kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
             try {
-                Identity.getAuthorizationClient(context)
-                    .clearToken(ClearTokenRequest.builder().setToken(tokenToClear).build())
-            } catch (_: Exception) {}
+                val authClient = Identity.getAuthorizationClient(context)
+                val resolvedToken = tokenToClear ?: run {
+                    // Cold-start sign-out: probe silently for any GMS-cached token without prompting UI
+                    val authRes = authClient.authorize(createAuthorizationRequest()).await()
+                    if (!authRes.hasResolution()) authRes.accessToken else null
+                }
+                if (!resolvedToken.isNullOrBlank()) {
+                    authClient.clearToken(ClearTokenRequest.builder().setToken(resolvedToken).build()).await()
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Best-effort Drive token cleanup on sign-out failed", e)
+            }
         }
     }
 

@@ -107,4 +107,37 @@ class PromptBudgetTest {
         assertTrue("Must preserve sources", budgeted.userPrompt.contains("[Source 1: A]"))
         assertTrue("Must end with question", budgeted.userPrompt.endsWith("Question: Where is the key stored?"))
     }
+
+    @Test
+    fun compactSub1BProfile_capsSourcesAndTokensForQwen35() {
+        val qwen35 = ModelInfo(
+            id = "noteflow_qwen3_5_0_8b",
+            name = "NoteFlow Qwen 3.5 0.8B",
+            description = "",
+            size = "~754 MB",
+            downloadUrl = "",
+            fileName = "noteflow-qwen3.5-0.8b-rag-v4.litertlm",
+            promptFormat = PromptFormat.CHATML,
+            isThinkingModel = true,
+            preferredMaxContextTokens = 4096,
+            ragPromptProfile = RagPromptProfile.COMPACT_SUB_1B
+        )
+        val cfg = PromptBudget.forModel(qwen35, effectiveContextTokens = 4096)
+        assertEquals(3072, cfg.maxPromptTokens)
+        assertEquals(5, cfg.maxSources)
+        assertEquals(1400, cfg.maxSourceChars)
+
+        val sources = List(8) { i ->
+            PromptBudget.EvidenceSource(title = "Note $i", text = "fact ".repeat(500), score = 1.0 - i * 0.1)
+        }
+        val budgeted = PromptBudget.buildGroundedUserPrompt(
+            query = "What are the facts?",
+            sources = sources,
+            systemPrompt = "You are NoteFlow.",
+            config = cfg
+        )
+        assertTrue(budgeted.includedSources <= 5)
+        assertTrue(budgeted.truncated)
+        assertTrue(budgeted.userPrompt.endsWith("Question: What are the facts?"))
+    }
 }

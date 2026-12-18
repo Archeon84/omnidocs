@@ -56,6 +56,7 @@ private const val KEY_LENGTH_BITS = 256
 // exhaust the heap (fully buffered JSON entries) or fill storage (audio/attachments).
 private const val MAX_ZIP_ENTRIES = 10_000
 private const val MAX_JSON_ENTRY_BYTES = 64L * 1024 * 1024      // 64 MB per JSON entry
+private const val MAX_IN_MEMORY_ENCRYPTED_BYTES = 64 * 1024 * 1024 // 64 MB threshold for in-memory AEAD verification
 private const val MAX_BINARY_ENTRY_BYTES = 512L * 1024 * 1024   // 512 MB per media entry
 private const val MAX_TOTAL_RESTORE_BYTES = 2L * 1024 * 1024 * 1024 // 2 GB expanded total
 
@@ -133,7 +134,6 @@ class LocalBackupService @Inject constructor(
      * Write a fresh backup ZIP into the user-picked folder, optionally encrypted with AES-256-GCM.
      */
     suspend fun createBackup(folderUri: Uri, password: String? = null): BackupResult = withContext(Dispatchers.IO) {
-        var tempZipFile: File? = null
         try {
             val notes = noteDao.getAllNotesIncludeDeleted()
             val recordings = recordingDao.getAllRecordingsIncludeDeleted()
@@ -194,17 +194,32 @@ class LocalBackupService @Inject constructor(
 
             val isEncrypted = !password.isNullOrBlank()
 
-            // If encrypted, build the ZIP in a cache file first, then encrypt to destination
-            val zipTargetStream = if (isEncrypted) {
-                tempZipFile = File(context.cacheDir, "backup_temp_${System.currentTimeMillis()}.zip")
-                FileOutputStream(tempZipFile)
-            } else {
-                context.contentResolver.openOutputStream(documentUri, "wt")
-                    ?: throw Exception("Failed to open backup output")
-            }
+            // Stream directly into CipherOutputStream when encrypted so unencrypted
+            // workspace archives never touch flash storage in cacheDir.
+            val destOs = context.contentResolver.openOutputStream(documentUri, "wt")
+                ?: throw Exception("Failed to open backup output")
 
-            zipTargetStream.use { rawOs ->
-                ZipOutputStream(rawOs.buffered()).use { zip ->
+            destOs.use { rawOut ->
+                val zipSink: java.io.OutputStream = if (isEncrypted) {
+                    val salt = ByteArray(SALT_LENGTH_BYTES).also { SecureRandom().nextBytes(it) }
+                    val iv = ByteArray(IV_LENGTH_BYTES).also { SecureRandom().nextBytes(it) }
+
+                    val keySpec = PBEKeySpec(password!!.toCharArray(), salt, PBKDF2_ITERATIONS_V2, KEY_LENGTH_BITS)
+                    val factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+                    val secretKey = SecretKeySpec(factory.generateSecret(keySpec).encoded, "AES")
+
+                    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                    cipher.init(Cipher.ENCRYPT_MODE, secretKey, GCMParameterSpec(TAG_LENGTH_BITS, iv))
+
+                    rawOut.write(MAGIC_HEADER_V2)
+                    rawOut.write(salt)
+                    rawOut.write(iv)
+                    CipherOutputStream(rawOut, cipher)
+                } else {
+                    rawOut
+                }
+
+                ZipOutputStream(zipSink.buffered()).use { zip ->
                     // manifest
                     val manifest = JSONObject().apply {
                         put("schemaVersion", SCHEMA_VERSION)
@@ -290,37 +305,6 @@ class LocalBackupService @Inject constructor(
                 }
             }
 
-            // If encryption is enabled, encrypt the temp zip to destination
-            if (isEncrypted && tempZipFile != null) {
-                val salt = ByteArray(SALT_LENGTH_BYTES).also { SecureRandom().nextBytes(it) }
-                val iv = ByteArray(IV_LENGTH_BYTES).also { SecureRandom().nextBytes(it) }
-
-                val keySpec = PBEKeySpec(password!!.toCharArray(), salt, PBKDF2_ITERATIONS_V2, KEY_LENGTH_BITS)
-                val factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
-                val secretKey = SecretKeySpec(factory.generateSecret(keySpec).encoded, "AES")
-
-                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-                cipher.init(Cipher.ENCRYPT_MODE, secretKey, GCMParameterSpec(TAG_LENGTH_BITS, iv))
-
-                val destOs = context.contentResolver.openOutputStream(documentUri, "wt")
-                    ?: throw Exception("Failed to open encrypted backup destination")
-
-                destOs.use { out ->
-                    out.write(MAGIC_HEADER_V2)
-                    out.write(salt)
-                    out.write(iv)
-                    CipherOutputStream(out, cipher).use { cipherOut ->
-                        FileInputStream(tempZipFile).use { fileIn ->
-                            val buffer = ByteArray(8192)
-                            var read: Int
-                            while (fileIn.read(buffer).also { read = it } != -1) {
-                                cipherOut.write(buffer, 0, read)
-                            }
-                        }
-                    }
-                }
-            }
-
             val encLabel = if (isEncrypted) " (AES-256 encrypted)" else ""
             val message = "Backed up ${notes.size} notes, ${recordings.size} recordings$encLabel" +
                 if (missingAudioCount > 0) " ($missingAudioCount audio missing)" else ""
@@ -328,8 +312,6 @@ class LocalBackupService @Inject constructor(
         } catch (e: Exception) {
             Log.e(TAG, "createBackup failed", e)
             BackupResult(false, "Backup failed: ${e.message}")
-        } finally {
-            tempZipFile?.delete()
         }
     }
 
@@ -348,13 +330,19 @@ class LocalBackupService @Inject constructor(
             val encryptionVersion = readEncryptionVersion(sourceUri)
             val isEncrypted = encryptionVersion != null
 
+            // Prevent silent encryption-downgrade attacks: if the caller supplied a
+            // password expecting an encrypted backup, reject unencrypted archives.
+            if (!isEncrypted && !password.isNullOrBlank()) {
+                return@withContext BackupResult(false, "Unencrypted backup rejected when a password was provided")
+            }
+
             if (isEncrypted) {
                 if (password.isNullOrBlank()) {
                     return@withContext BackupResult(false, "Password required: this backup is encrypted with AES-256-GCM")
                 }
 
                 val kdfIterations = if (encryptionVersion == 2) PBKDF2_ITERATIONS_V2 else PBKDF2_ITERATIONS_V1
-                tempRestoreZip = File(context.cacheDir, "restore_temp_${System.currentTimeMillis()}.zip")
+                var inMemoryZipBytes: ByteArray? = null
                 try {
                     context.contentResolver.openInputStream(sourceUri).use { input ->
                         if (input == null) throw Exception("Failed to open backup file")
@@ -377,17 +365,51 @@ class LocalBackupService @Inject constructor(
                         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
                         cipher.init(Cipher.DECRYPT_MODE, secretKey, GCMParameterSpec(TAG_LENGTH_BITS, iv))
 
-                        FileOutputStream(tempRestoreZip).use { fos ->
-                            CipherInputStream(input, cipher).use { cipherIn ->
-                                val buffer = ByteArray(8192)
-                                var read: Int
-                                while (cipherIn.read(buffer).also { read = it } != -1) {
-                                    fos.write(buffer, 0, read)
+                        // Prefer in-memory AEAD decryption (cipher.doFinal verifies the GCM tag
+                        // before any plaintext byte is ever parsed or written to disk).
+                        val cipherBuf = ByteArrayOutputStream()
+                        val readBuf = ByteArray(8192)
+                        var read: Int
+                        var streamedToDisk = false
+                        while (input.read(readBuf).also { read = it } != -1) {
+                            if (cipherBuf.size() + read <= MAX_IN_MEMORY_ENCRYPTED_BYTES) {
+                                cipherBuf.write(readBuf, 0, read)
+                            } else {
+                                // Large encrypted archive (>64 MB): stream through CipherInputStream
+                                // into temp file; any AEAD tag failure deletes tempRestoreZip before use.
+                                streamedToDisk = true
+                                tempRestoreZip = File(context.cacheDir, "restore_temp_${System.currentTimeMillis()}.zip")
+                                val combinedStream = java.io.SequenceInputStream(
+                                    java.io.ByteArrayInputStream(cipherBuf.toByteArray()),
+                                    java.io.SequenceInputStream(
+                                        java.io.ByteArrayInputStream(readBuf, 0, read),
+                                        input
+                                    )
+                                )
+                                FileOutputStream(tempRestoreZip).use { fos ->
+                                    CipherInputStream(combinedStream, cipher).use { cipherIn ->
+                                        val decBuf = ByteArray(8192)
+                                        var decRead: Int
+                                        var decryptedBytes = 0L
+                                        while (cipherIn.read(decBuf).also { decRead = it } != -1) {
+                                            decryptedBytes += decRead
+                                            if (decryptedBytes > MAX_TOTAL_RESTORE_BYTES) {
+                                                throw IllegalStateException("Encrypted backup exceeds maximum allowed size ($MAX_TOTAL_RESTORE_BYTES bytes)")
+                                            }
+                                            fos.write(decBuf, 0, decRead)
+                                        }
+                                    }
                                 }
+                                break
                             }
+                        }
+                        if (!streamedToDisk) {
+                            inMemoryZipBytes = cipher.doFinal(cipherBuf.toByteArray())
                         }
                     }
                 } catch (e: Exception) {
+                    tempRestoreZip?.delete()
+                    tempRestoreZip = null
                     val root = generateSequence(e as Throwable) { it.cause }.lastOrNull()
                     if (root is AEADBadTagException || e is AEADBadTagException ||
                         e.message?.contains("tag", ignoreCase = true) == true ||
@@ -397,10 +419,17 @@ class LocalBackupService @Inject constructor(
                     throw e
                 }
 
-                // Process decrypted zip
-                FileInputStream(tempRestoreZip).use { fileIn ->
-                    ZipInputStream(fileIn.buffered()).use { zip ->
+                // Process authenticated decrypted zip
+                val zipBytes = inMemoryZipBytes
+                if (zipBytes != null) {
+                    ZipInputStream(java.io.ByteArrayInputStream(zipBytes)).use { zip ->
                         readZipEntries(zip, jsonEntries, restoredKeys, { audioFileCount++ })
+                    }
+                } else {
+                    FileInputStream(tempRestoreZip!!).use { fileIn ->
+                        ZipInputStream(fileIn.buffered()).use { zip ->
+                            readZipEntries(zip, jsonEntries, restoredKeys, { audioFileCount++ })
+                        }
                     }
                 }
             } else {
@@ -474,7 +503,7 @@ class LocalBackupService @Inject constructor(
                             imageUrl = IncomingUriValidator.sanitizeImportedImageUrl(
                                 o.optString("imageUrl", "").ifEmpty { null }
                             ),
-                            attachments = o.optString("attachments", "[]"),
+                            attachments = sanitizeRestoredAttachmentsJson(o.optString("attachments", "[]")),
                             // Dirty on purpose: the cloud never acknowledged this
                             // row. Marking it synced would skip the next upload
                             // and strand restored data off-cloud until a later edit.
@@ -541,7 +570,12 @@ class LocalBackupService @Inject constructor(
                                 v is Int -> v.toLong()
                                 v is Long -> v
                                 v is Double -> v
-                                v is String -> if (col in blobCols) android.util.Base64.decode(v, android.util.Base64.NO_WRAP) else v
+                                v is String -> when {
+                                    col in blobCols -> android.util.Base64.decode(v, android.util.Base64.NO_WRAP)
+                                    table == "chat_messages" && col == "attachmentUri" ->
+                                        IncomingUriValidator.sanitizeImportedImageUrl(v)
+                                    else -> v
+                                }
                                 else -> null
                             }
                         }
@@ -661,6 +695,36 @@ class LocalBackupService @Inject constructor(
                 !storageKey.contains('/') &&
                 !storageKey.contains('\\') &&
                 safeFileName(storageKey) == storageKey
+        }
+
+        /**
+         * Sanitizes a restored `notes.attachments` JSON array, stripping any attachment
+         * entries carrying unsafe `file://`, `http(s)://`, or path-traversing URIs.
+         */
+        internal fun sanitizeRestoredAttachmentsJson(rawJson: String): String {
+            if (rawJson.isBlank() || rawJson.trim() == "[]") return "[]"
+            return try {
+                val arr = JSONArray(rawJson)
+                val clean = JSONArray()
+                for (i in 0 until arr.length()) {
+                    when (val item = arr.opt(i)) {
+                        is JSONObject -> {
+                            val uri = item.optString("uri", "").ifBlank { item.optString("path", "") }
+                            if (uri.isBlank() || IncomingUriValidator.sanitizeImportedImageUrl(uri) != null) {
+                                clean.put(item)
+                            }
+                        }
+                        is String -> {
+                            if (IncomingUriValidator.sanitizeImportedImageUrl(item) != null) {
+                                clean.put(item)
+                            }
+                        }
+                    }
+                }
+                clean.toString()
+            } catch (_: Exception) {
+                "[]"
+            }
         }
     }
 }

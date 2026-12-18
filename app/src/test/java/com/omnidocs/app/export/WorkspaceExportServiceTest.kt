@@ -212,4 +212,34 @@ class WorkspaceExportServiceTest {
             assertTrue(mdText.contains("""title: "Line1\ninjected: true\n\"Quoted\"\\slash""""))
         }
     }
+
+    @Test
+    fun testBuildWorkspaceZip_escapesMaliciousTagsInFrontmatter() = runBlocking {
+        val noteWithInjectedTags = NoteEntity(
+            id = "tag_inject",
+            title = "Tag Injection",
+            content = "<p>Body</p>",
+            plainText = "Body",
+            isPinned = false,
+            language = "en",
+            createdAt = 1000L,
+            updatedAt = 2000L,
+            imageUrl = null,
+            tags = "ok\n---\ninjected: evil"
+        )
+
+        `when`(noteDao.getAllNotes()).thenReturn(flowOf(listOf(noteWithInjectedTags)))
+        `when`(actionItemDao.getAllActionItems()).thenReturn(flowOf(emptyList()))
+        `when`(graphEngine.buildGraph()).thenReturn(GraphData(emptyList(), emptyList()))
+
+        val zipFile = tempFolder.newFile("test_workspace_tag_escape.zip")
+        exportService.buildWorkspaceZip(zipFile)
+
+        ZipFile(zipFile).use { zip ->
+            val mdEntry = zip.entries().asSequence().first { it.name.startsWith("notes/") && it.name.endsWith(".md") }
+            val mdText = zip.getInputStream(mdEntry).bufferedReader().readText()
+            assertTrue(mdText.contains("""tags: "ok\n---\ninjected: evil""""))
+            assertFalse(mdText.contains("\ninjected: evil\n"))
+        }
+    }
 }

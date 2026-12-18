@@ -390,7 +390,7 @@ class LocalChatViewModel @Inject constructor(
                     val errorMsg = LocalChatMessage(
                         sessionId = session.id,
                         role = "assistant",
-                        content = "⚠️ No local AI model found.\n\nPlease navigate to Settings -> AI Models to download an on-device model (e.g. Gemma 4 E2B). This chat operates strictly offline and will never connect to cloud services.",
+                        content = "⚠️ No local AI model found.\n\nPlease navigate to Settings -> AI Models to download an on-device model (e.g. NoteFlow Qwen 3.5 0.8B or Gemma 4 E2B). This chat operates strictly offline and will never connect to cloud services.",
                         timestamp = System.currentTimeMillis(),
                         isError = true
                     )
@@ -540,9 +540,12 @@ class LocalChatViewModel @Inject constructor(
     }
 
     fun stopGeneration() {
+        val wasActive = activeJob?.isActive == true || _isGenerating.value
         activeJob?.cancel()
         activeJob = null
-        llamaCppService.stopGeneration()
+        if (wasActive) {
+            llamaCppService.stopGeneration()
+        }
         _isGenerating.value = false
     }
 
@@ -556,7 +559,9 @@ class LocalChatViewModel @Inject constructor(
     }
 
     override fun onCleared() {
-        stopGeneration()
+        if (activeJob?.isActive == true || _isGenerating.value) {
+            stopGeneration()
+        }
         super.onCleared()
     }
 }

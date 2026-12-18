@@ -45,6 +45,9 @@ class MainActivity : FragmentActivity() {
     @Inject
     lateinit var onboardingPreferences: OnboardingPreferences
 
+    @Inject
+    lateinit var ragAnswerCache: com.omnidocs.app.agent.RagAnswerCache
+
     private var isUnlocked = mutableStateOf(false)
     private var authErrorMessage = mutableStateOf<String?>(null)
     private var lastBackgroundTimestamp = 0L
@@ -170,19 +173,9 @@ class MainActivity : FragmentActivity() {
             Intent.ACTION_VIEW -> {
                 val data = intent.data ?: return
                 if (data.scheme == "omnidocs") {
-                    when (data.host) {
-                        "quick_action" -> {
-                            val action = data.lastPathSegment
-                            if (!action.isNullOrBlank()) {
-                                pendingQuickAction.value = action
-                            }
-                        }
-                        "note" -> {
-                            val noteId = data.lastPathSegment
-                            if (!noteId.isNullOrBlank()) {
-                                pendingQuickAction.value = "open_note:$noteId"
-                            }
-                        }
+                    val validatedAction = parseOmnidocsDeepLink(data.host, data.lastPathSegment)
+                    if (validatedAction != null) {
+                        pendingQuickAction.value = validatedAction
                     }
                 }
             }
@@ -265,6 +258,9 @@ class MainActivity : FragmentActivity() {
     override fun onStop() {
         super.onStop()
         lastBackgroundTimestamp = System.currentTimeMillis()
+        if (securityPreferences.isAppLockEnabled.value) {
+            ragAnswerCache.invalidateAll()
+        }
     }
 
     override fun onResume() {
@@ -274,9 +270,29 @@ class MainActivity : FragmentActivity() {
             val now = System.currentTimeMillis()
             if (lastBackgroundTimestamp > 0L && (now - lastBackgroundTimestamp > lockGracePeriodMs)) {
                 isUnlocked.value = false
+                ragAnswerCache.invalidateAll()
             }
             if (!isUnlocked.value && biometricAuthManager.canAuthenticate()) {
                 triggerBiometricAuth()
+            }
+        }
+    }
+
+    companion object {
+        private val ALLOWED_QUICK_ACTIONS = setOf(
+            "new_note", "voice_capture", "ocr_scan", "ask", "study", "tasks", "home"
+        )
+        private val SAFE_NOTE_ID_REGEX = Regex("^[a-zA-Z0-9_-]{1,128}$")
+
+        /**
+         * Validates `omnidocs://` deep-link host and path segment against strict allowlists.
+         */
+        internal fun parseOmnidocsDeepLink(host: String?, lastPathSegment: String?): String? {
+            val segment = lastPathSegment?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            return when (host) {
+                "quick_action" -> if (segment in ALLOWED_QUICK_ACTIONS) segment else null
+                "note" -> if (SAFE_NOTE_ID_REGEX.matches(segment)) "open_note:$segment" else null
+                else -> null
             }
         }
     }

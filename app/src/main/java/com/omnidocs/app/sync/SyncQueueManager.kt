@@ -277,11 +277,21 @@ class SyncQueueManager @Inject constructor(
         val remoteWonContent = merged.content == remote.content && merged.content != local.content
         val contentSide = if (remoteWonContent) remote else local
         val newerSide = if (remote.updatedAt >= local.updatedAt) remote else local
+        val resolvedIsPinned = newerSide.isPinned
+        val resolvedRelatedNotes = newerSide.relatedNotes
         val resolvedPlainText = when {
             merged.content == local.content -> local.plainText
             merged.content == remote.content -> remote.plainText
             else -> com.omnidocs.app.util.HtmlSanitizer.toPlainText(merged.content)
         }
+        val matchesRemote = merged.title == remote.title &&
+            merged.content == remote.content &&
+            merged.tags == remote.tags &&
+            resolvedIsPinned == remote.isPinned &&
+            resolvedRelatedNotes == remote.relatedNotes &&
+            contentSide.attachments == remote.attachments &&
+            contentSide.imageUrl == remote.imageUrl &&
+            contentSide.language == remote.language
         return local.copy(
             title = merged.title,
             content = merged.content,
@@ -290,9 +300,9 @@ class SyncQueueManager @Inject constructor(
             imageUrl = contentSide.imageUrl,
             language = contentSide.language,
             tags = merged.tags,
-            isPinned = newerSide.isPinned,
-            relatedNotes = newerSide.relatedNotes,
-            isSynced = remoteWonContent,
+            isPinned = resolvedIsPinned,
+            relatedNotes = resolvedRelatedNotes,
+            isSynced = matchesRemote,
             updatedAt = System.currentTimeMillis()
         )
     }

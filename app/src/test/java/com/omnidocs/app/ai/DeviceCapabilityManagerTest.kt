@@ -31,12 +31,12 @@ class DeviceCapabilityManagerTest {
         assertTrue(profile.totalRamGb < 4.0)
 
         val lightModel = ModelInfo(
-            id = "qwen_2_5_0_5b",
-            name = "Qwen 2.5 0.5B",
+            id = "noteflow_qwen3_5_0_8b",
+            name = "NoteFlow Qwen 3.5 0.8B",
             description = "Light",
-            size = "350MB",
+            size = "754MB",
             downloadUrl = "url",
-            fileName = "qwen.task",
+            fileName = "noteflow-qwen3.5-0.8b-rag-v4.litertlm",
             minRamGb = 3
         )
         val heavyModel = ModelInfo(
@@ -84,12 +84,12 @@ class DeviceCapabilityManagerTest {
     fun testLowRamThreshold_boundary() {
         val bytesPerGb = 1024L * 1024L * 1024L
 
-        // 3 GB device -> low RAM, defaults to Qwen 2.5 0.5B
+        // 3 GB device -> low RAM, defaults to NoteFlow Qwen 3.5 0.8B
         val mem3Gb = ActivityManager.MemoryInfo().apply { totalMem = 3L * bytesPerGb }
         assertTrue(deviceCapabilityManager.isLowRamDevice(mem3Gb))
         assertEquals(DeviceCapabilityManager.DEFAULT_LOW_RAM_MODEL_ID, deviceCapabilityManager.getDefaultModelId(mem3Gb))
 
-        // 4 GB device -> low RAM, defaults to Qwen 2.5 0.5B
+        // 4 GB device -> low RAM, defaults to NoteFlow Qwen 3.5 0.8B
         val mem4Gb = ActivityManager.MemoryInfo().apply { totalMem = 4L * bytesPerGb }
         assertTrue(deviceCapabilityManager.isLowRamDevice(mem4Gb))
         assertEquals(DeviceCapabilityManager.DEFAULT_LOW_RAM_MODEL_ID, deviceCapabilityManager.getDefaultModelId(mem4Gb))

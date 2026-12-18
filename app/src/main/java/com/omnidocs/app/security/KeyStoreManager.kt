@@ -32,7 +32,7 @@ class KeyStoreManager @Inject constructor() {
     /**
      * Retrieves or generates the hardware-backed AES master key.
      */
-    fun getOrCreateMasterKey(): SecretKey {
+    fun getOrCreateMasterKey(): SecretKey = synchronized(keyLock) {
         if (!keyStore.containsAlias(MASTER_KEY_ALIAS)) {
             val keyGenerator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
             val keyGenParameterSpec = KeyGenParameterSpec.Builder(
@@ -47,7 +47,7 @@ class KeyStoreManager @Inject constructor() {
             keyGenerator.init(keyGenParameterSpec)
             keyGenerator.generateKey()
         }
-        return (keyStore.getEntry(MASTER_KEY_ALIAS, null) as KeyStore.SecretKeyEntry).secretKey
+        return@synchronized (keyStore.getEntry(MASTER_KEY_ALIAS, null) as KeyStore.SecretKeyEntry).secretKey
     }
 
     /**
@@ -94,5 +94,9 @@ class KeyStoreManager @Inject constructor() {
         val bytes = Base64.decode(base64Ciphertext, Base64.NO_WRAP)
         val decrypted = decrypt(bytes)
         return String(decrypted, Charsets.UTF_8)
+    }
+
+    private companion object {
+        val keyLock = Any()
     }
 }

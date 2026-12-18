@@ -25,6 +25,8 @@ class NllbTranslationService @Inject constructor(
     /** Id of the resident translation model; a selection change forces reload. */
     private var loadedModelId: String? = null
 
+    private var loadedModel: ModelInfo? = null
+
     private val supportedLanguages = mapOf(
         // East Asian
         "zho" to "Chinese",
@@ -146,7 +148,7 @@ class NllbTranslationService @Inject constructor(
             val translatedChunks = mutableListOf<String>()
             for ((index, chunk) in chunks.withIndex()) {
                 Log.d(TAG, "Translating chunk ${index + 1}/${chunks.size} (${chunk.length} chars)")
-                val prompt = Qwen3PromptBuilder.buildTranslatePrompt(chunk, lang, loadedPromptFormat)
+                val prompt = Qwen3PromptBuilder.buildTranslatePrompt(chunk, lang, loadedPromptFormat, loadedModel)
                 val raw = llamaCppService.generate(prompt, maxTokens = 2048)
                 if (raw != null) {
                     val cleaned = AiOutputProcessor.process(raw).trim()
@@ -254,6 +256,7 @@ class NllbTranslationService @Inject constructor(
                 modelLoaded = true
                 loadedModelId = model.id
                 loadedPromptFormat = model.promptFormat
+                loadedModel = model
                 Log.d(TAG, "Model loaded successfully: ${model.name}")
                 true
             } else {

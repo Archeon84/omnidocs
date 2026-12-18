@@ -191,6 +191,7 @@ class WorkspaceExportService @Inject constructor(
         baseName: String = "omnidocs_workspace"
     ): Boolean {
         return try {
+            com.omnidocs.app.util.ExportCacheCleaner.pruneStaleExports(context)
             val exportDir = File(context.cacheDir, "exports")
             exportDir.mkdirs()
             val fileName = "${baseName}_${System.currentTimeMillis()}.zip"
@@ -236,7 +237,7 @@ class WorkspaceExportService @Inject constructor(
             appendLine("---")
             appendLine("id: \"${escapeYaml(note.id)}\"")
             appendLine("title: \"${escapeYaml(note.title)}\"")
-            appendLine("tags: ${note.tags}")
+            appendLine("tags: ${formatTagsYaml(note.tags)}")
             appendLine("language: \"${escapeYaml(note.language)}\"")
             appendLine("createdAt: ${note.createdAt}")
             appendLine("updatedAt: ${note.updatedAt}")
@@ -266,5 +267,17 @@ class WorkspaceExportService @Inject constructor(
             .replace("\"", "\\\"")
             .replace("\r", "\\r")
             .replace("\n", "\\n")
+    }
+
+    internal fun formatTagsYaml(tagsRaw: String): String {
+        return try {
+            val arr = JSONArray(tagsRaw)
+            val items = (0 until arr.length()).map { idx ->
+                "\"${escapeYaml(arr.optString(idx, ""))}\""
+            }
+            "[${items.joinToString(", ")}]"
+        } catch (_: Exception) {
+            "\"${escapeYaml(tagsRaw)}\""
+        }
     }
 }

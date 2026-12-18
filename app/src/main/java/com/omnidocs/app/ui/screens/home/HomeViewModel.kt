@@ -505,12 +505,13 @@ class HomeViewModel @Inject constructor(
                 val nameIndex = it.getColumnIndex(OpenableColumns.DISPLAY_NAME)
                 if (nameIndex >= 0) {
                     val name = it.getString(nameIndex)
-                    return name.substringBeforeLast(".")
+                    if (!name.isNullOrBlank()) {
+                        return name
+                    }
                 }
             }
         }
-        val pathSegment = uri.lastPathSegment ?: "Imported"
-        return pathSegment.substringBeforeLast(".")
+        return uri.lastPathSegment?.takeIf { it.isNotBlank() } ?: "Imported"
     }
 
     fun shareSelectedNotes(format: String) {
@@ -538,7 +539,8 @@ class HomeViewModel @Inject constructor(
     private suspend fun shareAsPdf(notes: List<Note>, fileName: String) {
         try {
             val cacheFile = withContext(Dispatchers.IO) {
-                val sharedDir = File(context.cacheDir, "shared_notes").also { it.mkdirs() }
+                com.omnidocs.app.util.ExportCacheCleaner.pruneStaleExports(context)
+            val sharedDir = File(context.cacheDir, "shared_notes").also { it.mkdirs() }
                 val outFile = File(sharedDir, "$fileName.pdf")
                 val pdf = android.graphics.pdf.PdfDocument()
                 try {
@@ -621,7 +623,8 @@ class HomeViewModel @Inject constructor(
     private suspend fun shareAsDocx(notes: List<Note>, fileName: String) {
         try {
             val cacheFile = withContext(Dispatchers.IO) {
-                val sharedDir = File(context.cacheDir, "shared_notes").also { it.mkdirs() }
+                com.omnidocs.app.util.ExportCacheCleaner.pruneStaleExports(context)
+            val sharedDir = File(context.cacheDir, "shared_notes").also { it.mkdirs() }
                 val outFile = File(sharedDir, "$fileName.docx")
                 org.apache.poi.xwpf.usermodel.XWPFDocument().use { doc ->
                     for ((idx, note) in notes.withIndex()) {
@@ -686,6 +689,7 @@ class HomeViewModel @Inject constructor(
         try {
             // Must live under a FileProvider root (see file_paths.xml):
             // cache root itself is NOT shared.
+            com.omnidocs.app.util.ExportCacheCleaner.pruneStaleExports(context)
             val sharedDir = File(context.cacheDir, "shared_notes").also { it.mkdirs() }
             val cacheFile = File(sharedDir, fileName)
             cacheFile.writeText(content)

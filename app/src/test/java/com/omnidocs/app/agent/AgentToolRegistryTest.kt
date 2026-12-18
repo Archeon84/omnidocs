@@ -49,6 +49,8 @@ class AgentToolRegistryTest {
         override suspend fun completeActionItem(id: String, status: String, completedAt: Long, updatedAt: Long) {}
         override suspend fun deleteActionItemsByNoteId(noteId: String) { inserted.clear() }
         override suspend fun deletePendingActionItemsByNoteId(noteId: String) {}
+        override suspend fun getNoteIdsWithActionItemsSync(): List<String> =
+            inserted.map { it.noteId }.filter { it.isNotBlank() }.distinct()
     }
 
     @Before

@@ -42,5 +42,6 @@ object DatabaseModule {
     @Provides @Singleton fun provideAiArtifactDao(db: NotesDatabase): AiArtifactDao = db.aiArtifactDao()
     @Provides @Singleton fun provideFlashcardDao(db: NotesDatabase): FlashcardDao = db.flashcardDao()
     @Provides @Singleton fun provideChatDao(db: NotesDatabase): ChatDao = db.chatDao()
+    @Provides @Singleton fun provideRagSelfImprovementDao(db: NotesDatabase): RagSelfImprovementDao = db.ragSelfImprovementDao()
 }
 

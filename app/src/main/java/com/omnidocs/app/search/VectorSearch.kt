@@ -262,6 +262,27 @@ open class VectorSearch(
         bm25Weight: Float = 0.6f,
         semanticWeight: Float = 0.4f,
         limit: Int = 20
+    ): List<SearchResult> = hybridSearchWithOptions(
+        query = query,
+        bm25Weight = bm25Weight,
+        semanticWeight = semanticWeight,
+        limit = limit
+    )
+
+    /**
+     * Hybrid search with metadata filtering, fusion mode selection (RRF vs linear for exact queries),
+     * metadata note boosting (e.g. task/entity notes), and optional calibrated score floor.
+     */
+    open suspend fun hybridSearchWithOptions(
+        query: String,
+        bm25Weight: Float = 0.6f,
+        semanticWeight: Float = 0.4f,
+        limit: Int = 20,
+        useRrf: Boolean = true,
+        minUpdatedAt: Long? = null,
+        maxUpdatedAt: Long? = null,
+        preferredNoteIds: Set<String> = emptySet(),
+        customScoreFloor: Float? = null
     ): List<SearchResult> {
         val cleanQuery = query.trim()
         if (cleanQuery.isBlank()) return emptyList()
@@ -414,7 +435,7 @@ open class VectorSearch(
             val queryEmbedding = embeddingService.generateEmbedding(cleanQuery)
             if (annIndexManager != null) {
                 // Accelerate via ANN index (USearch HNSW on disk / memory)
-                if (annIndexManager.size() == 0) {
+                if (annIndexManager.size() == 0 || allEmbeddings.any { !annIndexManager.hasMetadata(it.id) }) {
                     annIndexManager.syncCorpus(allEmbeddings) { entity ->
                         embeddingService.cachedVector(entity.id, entity.createdAt, entity.embeddingVector)
                     }
@@ -492,7 +513,7 @@ open class VectorSearch(
 
         val results = mutableListOf<SearchResult>()
         val titleCheckTerms = Tokenizer.tokenize(cleanQuery)
-        val minScore = effectiveMinScore(titleCheckTerms.size)
+        val minScore = customScoreFloor ?: effectiveMinScore(titleCheckTerms.size)
         val maxRrf = 1.0f / (RRF_K + 1)
 
         for (noteId in bm25Scores.keys + semanticScores.keys) {
@@ -511,10 +532,8 @@ open class VectorSearch(
             val rBm25 = rankedBm25[noteId]
             val rSemantic = rankedSemantic[noteId]
 
-            // 2. Score-Aware RRF with Query Term Coordination:
-            // Scale rank reciprocal by the normalized score magnitude of each leg, and factor in
-            // how many of the query terms were matched in the document.
-            // Notes matching all terms ("ai" AND "agent") receive full weight; notes matching only 1 of 3+ terms are moderated.
+            // 2. Score-Aware RRF (or weighted linear fusion when useRrf == false, e.g. EXACT queries)
+            // with Query Term Coordination:
             val foldedPlain = Tokenizer.normalizeForMatch(note.plainText.lowercase())
             val foldedTitle = Tokenizer.normalizeForMatch(note.title.lowercase())
             val matchedTermsCount = titleCheckTerms.count {
@@ -524,19 +543,39 @@ open class VectorSearch(
                 matchedTermsCount.toFloat() / titleCheckTerms.size
             } else 1.0f
 
-            val rrfBm25 = if (rBm25 != null && bm25Raw > 0f) {
-                (bm25Raw * coordFactor) * (wBm25 / (RRF_K + rBm25))
+            val normSemantic = if (semanticRaw > 0f) {
+                ((semanticRaw - cosineFloor) / (1f - cosineFloor)).coerceIn(0f, 1f)
             } else 0f
 
-            val rrfSemantic = if (rSemantic != null && semanticRaw > 0f) {
-                val normSemantic = ((semanticRaw - cosineFloor) / (1f - cosineFloor)).coerceIn(0f, 1f)
-                normSemantic * (wSemantic / (RRF_K + rSemantic))
-            } else 0f
+            val fusedBase = if (useRrf) {
+                val rrfBm25 = if (rBm25 != null && bm25Raw > 0f) {
+                    (bm25Raw * coordFactor) * (wBm25 / (RRF_K + rBm25))
+                } else 0f
 
-            val rrf = rrfBm25 + rrfSemantic
+                val rrfSemantic = if (rSemantic != null && semanticRaw > 0f) {
+                    normSemantic * (wSemantic / (RRF_K + rSemantic))
+                } else 0f
 
-            // Normalized to [0,1] scale against theoretical max (rank 1 on both legs)
-            val fusedRrf = if (maxRrf > 0f) rrf / maxRrf else 0f
+                val rrf = rrfBm25 + rrfSemantic
+                if (maxRrf > 0f) rrf / maxRrf else 0f
+            } else {
+                // Direct weighted linear blend for exact/identifier queries
+                ((bm25Raw * coordFactor) * wBm25 + normSemantic * wSemantic).coerceIn(0f, 1f)
+            }
+
+            // Soft metadata alignment boosts (date range & task/entity provenance):
+            // boosts matching notes without hard-dropping notes whose content mentions a date.
+            var metadataMultiplier = 1.0f
+            if (preferredNoteIds.isNotEmpty() && note.id in preferredNoteIds) {
+                metadataMultiplier *= 1.15f
+            }
+            if (minUpdatedAt != null && maxUpdatedAt != null) {
+                if (note.updatedAt in minUpdatedAt..maxUpdatedAt) {
+                    metadataMultiplier *= 1.15f
+                }
+            }
+
+            val fusedRrf = (fusedBase * metadataMultiplier).coerceIn(0f, 1f)
 
             // Title match floors the score: the note is ABOUT the query even
             // when a long body dilutes the lexical/semantic legs.

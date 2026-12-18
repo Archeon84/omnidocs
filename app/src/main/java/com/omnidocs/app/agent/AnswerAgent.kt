@@ -59,10 +59,14 @@ private const val THINK_REOPEN_EARLY_CHARS = 200
  * context window. Requesting more than fits is the classic truncation:
  * the native loop hits the ceiling mid-sentence.
  */
-internal fun computeRequestedMaxTokens(promptChars: Int): Int {
+internal fun computeRequestedMaxTokens(
+    promptChars: Int,
+    nCtxTokens: Int = N_CTX_TOKENS,
+    maxAnswerTokens: Int = ANSWER_MAX_TOKENS
+): Int {
     val promptTokens = PromptBudget.estimateTokens(promptChars)
-    val availableRoom = (N_CTX_TOKENS - promptTokens - CTX_SAFETY_MARGIN_TOKENS).coerceAtLeast(0)
-    return minOf(ANSWER_MAX_TOKENS, availableRoom)
+    val availableRoom = (nCtxTokens - promptTokens - CTX_SAFETY_MARGIN_TOKENS).coerceAtLeast(0)
+    return minOf(maxAnswerTokens, availableRoom)
         .coerceAtLeast(minOf(ANSWER_MIN_TOKENS, availableRoom).coerceAtLeast(128))
 }
 
@@ -221,6 +225,15 @@ class AnswerAgent @Inject constructor(
             )
         }
 
+        val model = resolveActiveModel(modelPreferences, modelDownloadManager)
+        val effectiveCtx = if (model != null) {
+            llamaCppService.getEffectiveMaxContextTokens(model).coerceAtLeast(2048)
+        } else {
+            N_CTX_TOKENS
+        }
+        val budgetConfig = PromptBudget.forModel(model, effectiveCtx)
+        val maxSourcesAllowed = minOf(MAX_CITATIONS, budgetConfig.maxSources)
+
         // Build grounded evidence context. Each citation carries its own
         // retrieval score and 1-based source index so later stages never
         // re-index into candidatesArray (skipped malformed entries shift it).
@@ -231,7 +244,7 @@ class AnswerAgent @Inject constructor(
         for (i in 0 until candidatesArray.length()) {
             // More sources mean a bigger prompt (slower prefill) and small
             // models only reliably cite the first handful anyway.
-            if (sourceNumber >= MAX_CITATIONS) break
+            if (sourceNumber >= maxSourcesAllowed) break
             // One malformed candidate must not abort the whole answer step.
             val obj = try {
                 candidatesArray.getJSONObject(i)
@@ -252,7 +265,7 @@ class AnswerAgent @Inject constructor(
             sourceNumber++
             sources.add(PromptBudget.EvidenceSource(displayTitle, text, score, sourceNumber))
 
-            val quoteSnippet = text.take(PromptBudget.MAX_SOURCE_CHARS)
+            val quoteSnippet = text.take(budgetConfig.maxSourceChars)
             val quoteHash = MessageDigest.getInstance("SHA-256")
                 .digest(quoteSnippet.toByteArray())
                 .joinToString("") { "%02x".format(it) }
@@ -284,7 +297,6 @@ class AnswerAgent @Inject constructor(
             )
         }
 
-        val model = resolveActiveModel(modelPreferences, modelDownloadManager)
         val topScore = citations.maxOf { it.score }
 
         val answerText: String
@@ -293,8 +305,16 @@ class AnswerAgent @Inject constructor(
         var answerIncomplete = false
         var stopReasonName = "not_generated"
         if (model != null) {
-            val langInstruction = if (language.lowercase() != "en") "\nEnsure your answer is in $language language." else ""
-            val systemPrompt = """You are a grounded knowledge assistant.
+            val langInstruction = if (language.lowercase() != "en") "\nWrite your answer in $language." else ""
+            val systemPrompt = if (model.ragPromptProfile == com.omnidocs.app.ai.RagPromptProfile.COMPACT_SUB_1B) {
+                """You are NoteFlow, a precise offline grounded note assistant.
+Answer directly using ONLY facts explicitly stated in the <source> blocks below.
+Cite every fact inline immediately with [Source X] (example: `- **Deadline**: May 12 [Source 1]`).
+Use `### Headings`, `- **Term**: detail [Source X]` bullets, and **bold** key values.
+If the sources do not cover the question, reply: "Insufficient evidence in your workspace."
+Never invent facts, extrapolate, or repeat the question.$langInstruction"""
+            } else {
+                """You are a grounded knowledge assistant.
 Answer the user's question directly and concisely using ONLY the provided sources. If the sources do not contain enough information to answer part or all of the question, state clearly: "Insufficient evidence in your workspace."
 Always cite sources by their [Source X] labels immediately following the facts they support.
 
@@ -308,14 +328,18 @@ Formatting & Structure:
   - Use `### Heading` for distinct sections or topics.
   - Use bullet points (`- `) with bold leading terms (e.g. `- **Key Item**: detail [Source 1]`) for lists and takeaways.
   - Bold key terms, dates, and conclusions (`**bold text**`).
-• Provide a direct, factual answer without meta-commentary, preamble, or conversational filler.
-• Do NOT include thinking tags (<think>...</think>), internal chain of thought, reasoning steps, or internal monologue.
-• Do NOT repeat the question or generate duplicate answer variations.
-• Do NOT simulate conversation turns, role tags, or Q&A loops.$langInstruction"""
+• Provide a direct, factual answer without meta-commentary, preamble, or conversational filler.$langInstruction"""
+            }
 
             // Budget the prompt so the trailing Question: always fits the
             // native context window; worst sources are dropped first.
-            val budgeted = PromptBudget.buildGroundedUserPrompt(query, sources, systemPrompt, conversationHistory)
+            val budgeted = PromptBudget.buildGroundedUserPrompt(
+                query = query,
+                sources = sources,
+                systemPrompt = systemPrompt,
+                conversationHistory = conversationHistory,
+                config = budgetConfig
+            )
             if (budgeted.truncated) {
                 Log.w(
                     "AnswerAgent",
@@ -324,8 +348,7 @@ Formatting & Structure:
             }
             val buildPromptFor = { reinforced: Boolean ->
                 val sys = if (reinforced) {
-                    systemPrompt + "\nAnswer directly in a single response. " +
-                        "Do not include any reasoning, thinking tags, or internal monologue."
+                    systemPrompt + "\nRespond directly with the final answer only."
                 } else {
                     systemPrompt
                 }
@@ -336,7 +359,11 @@ Formatting & Structure:
             // Never request more than fits: the native loop breaks at the
             // context ceiling mid-sentence, so the request must leave room
             // for the prompt already in the window.
-            val requestedMaxTokens = computeRequestedMaxTokens(prompt.length)
+            val requestedMaxTokens = computeRequestedMaxTokens(
+                promptChars = prompt.length,
+                nCtxTokens = effectiveCtx,
+                maxAnswerTokens = budgetConfig.generationReserve
+            )
 
             // Filter thinking spans live so neither the streamed UI nor the
             // collected answer (and its [Source X] citation parse) ever sees
@@ -348,7 +375,11 @@ Formatting & Structure:
             )
             suspend fun runAttempt(reinforced: Boolean): AttemptResult {
                 val attemptPrompt = if (reinforced) buildPromptFor(true) else prompt
-                val attemptMaxTokens = computeRequestedMaxTokens(attemptPrompt.length)
+                val attemptMaxTokens = computeRequestedMaxTokens(
+                    promptChars = attemptPrompt.length,
+                    nCtxTokens = effectiveCtx,
+                    maxAnswerTokens = budgetConfig.generationReserve
+                )
                 val thinkFilter = ThinkingStreamFilter()
                 val stopFilter = StopStringFilter()
                 var streamFailed = false

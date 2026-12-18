@@ -15,6 +15,8 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.foundation.text.ClickableText
 import androidx.compose.material.icons.filled.Source
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.ThumbDown
+import androidx.compose.material.icons.filled.ThumbUp
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -47,7 +49,7 @@ fun AskNotesScreen(
     val isDeviceWarm by viewModel.isDeviceWarm.collectAsState()
     var input by remember { mutableStateOf("") }
     val listState = rememberLazyListState()
-    var selectedCitationForPreview by remember { mutableStateOf<Citation?>(null) }
+    var selectedCitationForPreview by remember { mutableStateOf<Pair<GroundedAskMessage, Citation>?>(null) }
 
     // Auto-scroll to the newest round as answers arrive.
     LaunchedEffect(messages.size, streamingText.length) {
@@ -127,10 +129,11 @@ fun AskNotesScreen(
                         AskRound(
                             message = msg,
                             onCitationClick = { citation ->
-                                selectedCitationForPreview = citation
+                                selectedCitationForPreview = msg to citation
                             },
                             onRetry = { viewModel.retry(msg) },
-                            onContinue = { viewModel.continueAnswer(msg) }
+                            onContinue = { viewModel.continueAnswer(msg) },
+                            onFeedback = { rating -> viewModel.submitFeedback(msg, rating) }
                         )
                     }
                     error?.let {
@@ -238,10 +241,11 @@ fun AskNotesScreen(
         }
     }
 
-    selectedCitationForPreview?.let { citation ->
+    selectedCitationForPreview?.let { (msg, citation) ->
         CitationPreviewBottomSheet(
             citation = citation,
             onJumpToNote = {
+                viewModel.recordCitationClick(msg, citation)
                 val targetNoteId = citation.noteId
                 val targetSnippet = citation.quoteSnippet
                 selectedCitationForPreview = null
@@ -259,7 +263,8 @@ private fun AskRound(
     message: GroundedAskMessage,
     onCitationClick: (Citation) -> Unit,
     onRetry: () -> Unit,
-    onContinue: () -> Unit
+    onContinue: () -> Unit,
+    onFeedback: (Int) -> Unit = {}
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         // Question bubble (right-aligned)
@@ -385,6 +390,54 @@ private fun AskRound(
                         Spacer(Modifier.width(4.dp))
                         TextButton(onClick = onRetry) {
                             Text("Retry")
+                        }
+                    }
+                }
+                if (message.fromCache || (!message.insufficientEvidence && message.jobId.isNotBlank())) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (message.fromCache) {
+                            Text(
+                                text = "Cached",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(end = 8.dp)
+                            )
+                        }
+                        if (!message.insufficientEvidence && message.jobId.isNotBlank()) {
+                            IconButton(
+                                onClick = { onFeedback(1) },
+                                modifier = Modifier.size(32.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.ThumbUp,
+                                    contentDescription = "Helpful answer",
+                                    modifier = Modifier.size(16.dp),
+                                    tint = if (message.userRating > 0) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    }
+                                )
+                            }
+                            IconButton(
+                                onClick = { onFeedback(-1) },
+                                modifier = Modifier.size(32.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.ThumbDown,
+                                    contentDescription = "Unhelpful answer",
+                                    modifier = Modifier.size(16.dp),
+                                    tint = if (message.userRating < 0) {
+                                        MaterialTheme.colorScheme.error
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    }
+                                )
+                            }
                         }
                     }
                 }

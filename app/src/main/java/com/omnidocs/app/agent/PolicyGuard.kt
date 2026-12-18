@@ -45,9 +45,9 @@ class DefaultPolicyGuard @Inject constructor(
             return PolicyDecision.Denied("Cloud processing is forbidden in LOCAL_ONLY privacy mode.")
         }
 
-        // If cloud is required, verify provider allowance and user opt-in
+        // If cloud is required, verify provider allowance and explicit user opt-in (fail closed)
         val cloudAllowedByProvider = modelPolicy.allowedProviders.any { it != "llama_cpp" }
-        val cloudOptedIn = securityPreferences?.cloudOptIn?.value ?: true
+        val cloudOptedIn = securityPreferences?.cloudOptIn?.value ?: false
         if (requiresCloud && (!cloudAllowedByProvider || !cloudOptedIn)) {
             return PolicyDecision.RequiresUserConsent("Operation requires cloud AI provider which is not enabled.")
         }

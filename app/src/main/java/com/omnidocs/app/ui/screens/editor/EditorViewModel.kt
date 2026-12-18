@@ -631,6 +631,7 @@ class EditorViewModel @Inject constructor(
                 val safeName = note.title.take(50).replace(Regex("[^a-zA-Z0-9\\s-]"), "").trim().replace(Regex("\\s+"), "_")
                 val fileName = if (safeName.isNotEmpty()) "$safeName.md" else "note.md"
                 val dir = java.io.File(context.cacheDir, "exports")
+                com.omnidocs.app.util.ExportCacheCleaner.pruneStaleExports(context)
                 dir.mkdirs()
                 val file = java.io.File(dir, fileName)
                 file.writeText("# ${note.title}\n\n$markdown")
@@ -915,9 +916,12 @@ class EditorViewModel @Inject constructor(
     }
 
     fun dismissAiPreview() {
+        val wasActive = aiPreviewJob?.isActive == true
         aiPreviewJob?.cancel()
         aiPreviewJob = null
-        aiService.stopCurrentGeneration()
+        if (wasActive) {
+            aiService.stopCurrentGeneration()
+        }
         _aiPreview.value = null
     }
 
@@ -1039,13 +1043,19 @@ class EditorViewModel @Inject constructor(
     }
 
     fun stopIntelligence() {
+        val hadActiveIntelligence =
+            askJob?.isActive == true ||
+            explainJob?.isActive == true ||
+            conceptsJob?.isActive == true
         askJob?.cancel()
         explainJob?.cancel()
         conceptsJob?.cancel()
         askJob = null
         explainJob = null
         conceptsJob = null
-        noteIntelligenceService.stopIntelligence()
+        if (hadActiveIntelligence) {
+            noteIntelligenceService.stopIntelligence()
+        }
         _isIntelligenceLoading.value = false
         _intelligenceStreaming.value = ""
     }
@@ -1062,8 +1072,9 @@ class EditorViewModel @Inject constructor(
     private fun stripHtml(html: String): String {
         if (html == lastHtmlContent) return lastPlainText
         val plain = android.text.Html.fromHtml(html, android.text.Html.FROM_HTML_MODE_COMPACT)
-            .toString()
-            .trim()
+            ?.toString()
+            ?.trim()
+            ?: ""
         lastHtmlContent = html
         lastPlainText = plain
         return plain
@@ -1071,11 +1082,23 @@ class EditorViewModel @Inject constructor(
 
     override fun onCleared() {
         super.onCleared()
+        val hadActiveIntelligence =
+            askJob?.isActive == true ||
+            explainJob?.isActive == true ||
+            conceptsJob?.isActive == true
+        val hadActivePreview = aiPreviewJob?.isActive == true
         askJob?.cancel()
         explainJob?.cancel()
         conceptsJob?.cancel()
         aiPreviewJob?.cancel()
-        noteIntelligenceService.stopIntelligence()
+        // Only stop global LLM inference when this ViewModel actually owns an active
+        // intelligence/preview job; otherwise onCleared() after back-navigation would
+        // abort off-ViewModel post-save jobs (EvidenceExtractor / AutoTagger).
+        if (hadActiveIntelligence) {
+            noteIntelligenceService.stopIntelligence()
+        } else if (hadActivePreview) {
+            aiService.stopCurrentGeneration()
+        }
         audioPlaybackController.stop()
     }
 

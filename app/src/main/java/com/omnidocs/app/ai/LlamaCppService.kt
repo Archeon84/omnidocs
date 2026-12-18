@@ -95,6 +95,9 @@ class LlamaCppService @Inject constructor(
 
     fun wasPromptTruncated(): Boolean = liteRtLmService.wasPromptTruncated()
 
+    fun getEffectiveMaxContextTokens(model: ModelInfo? = null): Int =
+        liteRtLmService.getEffectiveMaxContextTokens(model)
+
     suspend fun unloadModel() {
         liteRtLmService.unloadModel()
     }

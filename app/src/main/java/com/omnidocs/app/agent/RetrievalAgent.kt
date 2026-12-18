@@ -2,8 +2,11 @@ package com.omnidocs.app.agent
 
 import com.omnidocs.app.ai.NoteBlockAdapter
 import com.omnidocs.app.ai.SmartSnippetExtractor
+import com.omnidocs.app.data.local.ActionItemDao
 import com.omnidocs.app.data.local.ContentBlockDao
 import com.omnidocs.app.data.local.EmbeddingDao
+import com.omnidocs.app.data.local.EntityDao
+import com.omnidocs.app.data.local.EntityMentionDao
 import com.omnidocs.app.data.local.NoteDao
 import com.omnidocs.app.data.local.NoteLinkDao
 import com.omnidocs.app.data.local.entity.ContentBlockEntity
@@ -26,7 +29,9 @@ data class EvidenceCandidate(
     val blockId: String? = null,
     val startOffset: Int? = null,
     val endOffset: Int? = null,
-    val score: Float
+    val score: Float,
+    val matchType: String = "hybrid",
+    val isGraphExpanded: Boolean = false
 )
 
 /**
@@ -45,6 +50,9 @@ class RetrievalAgent(
     private val noteLinkDao: NoteLinkDao,
     private val embeddingDao: EmbeddingDao?,
     private val embeddingService: EmbeddingService?,
+    private val actionItemDao: ActionItemDao?,
+    private val entityDao: EntityDao?,
+    private val entityMentionDao: EntityMentionDao?,
     @Suppress("UNUSED_PARAMETER") dummy: Unit?
 ) : Agent {
 
@@ -58,11 +66,31 @@ class RetrievalAgent(
         noteBlockAdapter: NoteBlockAdapter,
         noteLinkDao: NoteLinkDao,
         embeddingDao: EmbeddingDao,
+        embeddingService: EmbeddingService,
+        actionItemDao: ActionItemDao,
+        entityDao: EntityDao,
+        entityMentionDao: EntityMentionDao
+    ) : this(
+        vectorSearch, noteDao, contentBlockDao, smartSnippetExtractor,
+        vocabularyDictionaryService, noteBlockAdapter, noteLinkDao,
+        embeddingDao, embeddingService, actionItemDao, entityDao, entityMentionDao, null
+    )
+
+    /** Secondary constructor for tests without metadata DAOs (9 parameters) */
+    constructor(
+        vectorSearch: VectorSearch,
+        noteDao: NoteDao,
+        contentBlockDao: ContentBlockDao,
+        smartSnippetExtractor: SmartSnippetExtractor,
+        vocabularyDictionaryService: VocabularyDictionaryService,
+        noteBlockAdapter: NoteBlockAdapter,
+        noteLinkDao: NoteLinkDao,
+        embeddingDao: EmbeddingDao,
         embeddingService: EmbeddingService
     ) : this(
         vectorSearch, noteDao, contentBlockDao, smartSnippetExtractor,
         vocabularyDictionaryService, noteBlockAdapter, noteLinkDao,
-        embeddingDao, embeddingService, null
+        embeddingDao, embeddingService, null, null, null, null
     )
 
     /** Secondary constructor for tests without embeddingDao (7 parameters) */
@@ -77,7 +105,7 @@ class RetrievalAgent(
     ) : this(
         vectorSearch, noteDao, contentBlockDao, smartSnippetExtractor,
         vocabularyDictionaryService, noteBlockAdapter, noteLinkDao,
-        null, null, null
+        null, null, null, null, null, null
     )
 
     override val id: String = "agent_retrieval"
@@ -95,20 +123,46 @@ class RetrievalAgent(
         val topK = input.payload["topK"]?.toIntOrNull() ?: 10
         val bm25Weight = input.payload["bm25Weight"]?.toFloatOrNull() ?: 0.5f
         val semanticWeight = input.payload["semanticWeight"]?.toFloatOrNull() ?: 0.5f
+        val useRrf = input.payload["useRrf"]?.toBooleanStrictOrNull() ?: true
+        val dateRangeStartMs = input.payload["dateRangeStartMs"]?.toLongOrNull()
+        val dateRangeEndMs = input.payload["dateRangeEndMs"]?.toLongOrNull()
+        val preferTaskNotes = input.payload["preferTaskNotes"]?.toBooleanStrictOrNull() ?: false
+        val preferEntityNotes = input.payload["preferEntityNotes"]?.toBooleanStrictOrNull() ?: false
+        val customScoreFloor = input.payload["customScoreFloor"]?.toFloatOrNull()
 
-        val candidates = retrieveEvidence(query, bm25Weight, semanticWeight, topK)
+        val candidates = retrieveEvidence(
+            query = query,
+            bm25Weight = bm25Weight,
+            semanticWeight = semanticWeight,
+            topK = topK,
+            useRrf = useRrf,
+            dateRangeStartMs = dateRangeStartMs,
+            dateRangeEndMs = dateRangeEndMs,
+            preferTaskNotes = preferTaskNotes,
+            preferEntityNotes = preferEntityNotes,
+            customScoreFloor = customScoreFloor
+        )
 
         if (candidates.isEmpty()) {
             return AgentResult.Success(
                 payload = mapOf(
                     "candidateCount" to 0,
                     "candidatesJson" to "[]",
-                    "insufficientEvidence" to true
+                    "insufficientEvidence" to true,
+                    "bm25LegCount" to 0,
+                    "semanticLegCount" to 0,
+                    "graphLegCount" to 0,
+                    "topScore" to 0.0,
+                    "graphNoteIdsJson" to "[]"
                 )
             )
         }
 
         val jsonArray = JSONArray()
+        var bm25LegCount = 0
+        var semanticLegCount = 0
+        var graphLegCount = 0
+        val graphNoteIds = JSONArray()
         for (c in candidates) {
             val obj = JSONObject()
             obj.put("noteId", c.noteId)
@@ -118,14 +172,36 @@ class RetrievalAgent(
             obj.put("startOffset", c.startOffset ?: -1)
             obj.put("endOffset", c.endOffset ?: -1)
             obj.put("score", c.score.toDouble())
+            obj.put("matchType", c.matchType)
+            obj.put("isGraphExpanded", c.isGraphExpanded)
             jsonArray.put(obj)
+
+            when {
+                c.isGraphExpanded -> {
+                    graphLegCount++
+                    graphNoteIds.put(c.noteId)
+                }
+                c.matchType == "bm25" -> bm25LegCount++
+                c.matchType == "semantic" -> semanticLegCount++
+                else -> {
+                    bm25LegCount++
+                    semanticLegCount++
+                }
+            }
         }
+
+        val topScore = candidates.maxOfOrNull { it.score }?.toDouble() ?: 0.0
 
         return AgentResult.Success(
             payload = mapOf(
                 "candidateCount" to candidates.size,
                 "candidatesJson" to jsonArray.toString(),
-                "insufficientEvidence" to false
+                "insufficientEvidence" to false,
+                "bm25LegCount" to bm25LegCount,
+                "semanticLegCount" to semanticLegCount,
+                "graphLegCount" to graphLegCount,
+                "topScore" to topScore,
+                "graphNoteIdsJson" to graphNoteIds.toString()
             )
         )
     }
@@ -137,17 +213,62 @@ class RetrievalAgent(
         query: String,
         bm25Weight: Float,
         semanticWeight: Float,
-        topK: Int
+        topK: Int,
+        useRrf: Boolean = true,
+        dateRangeStartMs: Long? = null,
+        dateRangeEndMs: Long? = null,
+        preferTaskNotes: Boolean = false,
+        preferEntityNotes: Boolean = false,
+        customScoreFloor: Float? = null
     ): List<EvidenceCandidate> {
-        // Normalize query: clean BM shorthand, standardize acronym casing
+        // Normalize query: clean BM shorthand, standardize acronym casing & learned personal aliases
         val normalizedQuery = vocabularyDictionaryService.normalizeTranscript(query)
 
-        val searchResults: List<SearchResult> = vectorSearch.hybridSearch(
-            query = normalizedQuery,
-            bm25Weight = bm25Weight,
-            semanticWeight = semanticWeight,
-            limit = topK * 2
-        )
+        // Resolve optional metadata-preferred note IDs for TASK / ENTITY queries
+        val preferredNoteIds = mutableSetOf<String>()
+        if (preferTaskNotes && actionItemDao != null) {
+            try {
+                preferredNoteIds.addAll(actionItemDao.getNoteIdsWithActionItemsSync())
+            } catch (_: Exception) { /* best-effort */ }
+        }
+        if (preferEntityNotes && entityDao != null && entityMentionDao != null) {
+            try {
+                val queryLower = normalizedQuery.lowercase()
+                val matchedEntityIds = entityDao.getAllEntitiesSync()
+                    .filter { it.canonicalName.length >= 2 && queryLower.contains(it.canonicalName.lowercase()) }
+                    .map { it.id }
+                if (matchedEntityIds.isNotEmpty()) {
+                    preferredNoteIds.addAll(entityMentionDao.getNoteIdsForEntitiesSync(matchedEntityIds))
+                }
+            } catch (_: Exception) { /* best-effort */ }
+        }
+
+        val hasAdvancedOptions = !useRrf ||
+            dateRangeStartMs != null ||
+            dateRangeEndMs != null ||
+            preferredNoteIds.isNotEmpty() ||
+            customScoreFloor != null
+
+        val searchResults: List<SearchResult> = if (!hasAdvancedOptions) {
+            vectorSearch.hybridSearch(
+                query = normalizedQuery,
+                bm25Weight = bm25Weight,
+                semanticWeight = semanticWeight,
+                limit = topK * 2
+            )
+        } else {
+            vectorSearch.hybridSearchWithOptions(
+                query = normalizedQuery,
+                bm25Weight = bm25Weight,
+                semanticWeight = semanticWeight,
+                limit = topK * 2,
+                useRrf = useRrf,
+                minUpdatedAt = dateRangeStartMs,
+                maxUpdatedAt = dateRangeEndMs,
+                preferredNoteIds = preferredNoteIds,
+                customScoreFloor = customScoreFloor
+            )
+        }
 
         // Single gate (VectorSearch already enforces its floor) plus
         // a drift guard for the semantic leg: at the old 0.05 floor every
@@ -201,7 +322,8 @@ class RetrievalAgent(
                             blockId = block.id,
                             startOffset = block.startOffset,
                             endOffset = block.endOffset,
-                            score = result.rawScore
+                            score = result.rawScore,
+                            matchType = result.matchType
                         )
                     )
                 }
@@ -247,7 +369,8 @@ class RetrievalAgent(
                                         blockId = null,
                                         startOffset = chunk.startOffset,
                                         endOffset = chunk.endOffset,
-                                        score = result.rawScore
+                                        score = result.rawScore,
+                                        matchType = result.matchType
                                     )
                                 )
                                 extractedPassageCount++
@@ -262,7 +385,7 @@ class RetrievalAgent(
                             if (pIdx in segments.indices) {
                                 val matchedSegment = segments[pIdx]
                                 if (matchedSegment.content.isNotBlank()) {
-                                    val expandedText = noteBlockAdapter.expandToParentContext(matchedSegment, canonicalText, maxChars = 2400)
+                                    val expandedText = noteBlockAdapter.expandToParentContext(matchedSegment, canonicalText, maxChars = 1600)
                                     val titleWithSection = if (!matchedSegment.headerContext.isNullOrBlank()) {
                                         "${note.title} > ${matchedSegment.headerContext}"
                                     } else {
@@ -276,7 +399,8 @@ class RetrievalAgent(
                                             blockId = null,
                                             startOffset = matchedSegment.startOffset,
                                             endOffset = matchedSegment.endOffset,
-                                            score = result.rawScore
+                                            score = result.rawScore,
+                                            matchType = result.matchType
                                         )
                                     )
                                     extractedPassageCount++
@@ -299,7 +423,8 @@ class RetrievalAgent(
                                 blockId = null,
                                 startOffset = snippetStart,
                                 endOffset = snippetStart + snippet.length,
-                                score = result.rawScore
+                                score = result.rawScore,
+                                matchType = result.matchType
                             )
                         )
                     }
@@ -366,7 +491,9 @@ class RetrievalAgent(
                                         blockId = null,
                                         startOffset = 0,
                                         endOffset = snippet.length,
-                                        score = graphScore
+                                        score = graphScore,
+                                        matchType = "graph",
+                                        isGraphExpanded = true
                                     )
                                 )
                             }
@@ -411,7 +538,9 @@ class RetrievalAgent(
                                                             blockId = null,
                                                             startOffset = 0,
                                                             endOffset = twoHopSnippet.length,
-                                                            score = twoHopScore
+                                                            score = twoHopScore,
+                                                            matchType = "graph",
+                                                            isGraphExpanded = true
                                                         )
                                                     )
                                                 }

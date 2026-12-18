@@ -3,6 +3,8 @@ package com.omnidocs.app.agent
 import com.omnidocs.app.ai.LlamaCppService
 import com.omnidocs.app.ai.ModelDownloadManager
 import com.omnidocs.app.ai.ModelPreferences
+import com.omnidocs.app.ai.PromptBuilder
+import com.omnidocs.app.ai.RagPromptProfile
 import com.omnidocs.app.ai.resolveActiveModel
 import org.json.JSONArray
 import org.json.JSONObject
@@ -68,25 +70,26 @@ class TaskAgent @Inject constructor(
             val model = resolveActiveModel(modelPreferences, modelDownloadManager)
             if (model != null) {
                 try {
+                    val isCompact = model.ragPromptProfile == RagPromptProfile.COMPACT_SUB_1B
+                    val batchChars = if (isCompact) 1400 else 2000
+                    val groupSize = if (isCompact) 2 else 3
                     val segments = noteBlockAdapter.chunkText("task", "Doc", text)
                     val batches = if (segments.size <= 1) {
-                        listOf(text.take(2000))
+                        listOf(text.take(batchChars))
                     } else {
-                        segments.chunked(3).map { chunkGroup ->
-                            chunkGroup.joinToString("\n\n") { it.content }.take(2000)
+                        segments.chunked(groupSize).map { chunkGroup ->
+                            chunkGroup.joinToString("\n\n") { it.content }.take(batchChars)
                         }
                     }
 
+                    val systemPrompt = "You are a task extraction assistant. Extract only explicit actionable tasks.\n" +
+                        "Return ONLY a valid JSON array of objects with keys: \"title\", \"owner\", \"priority\" (LOW, MEDIUM, HIGH).\n" +
+                        "If no actionable tasks exist, return []."
+
                     val allTasks = mutableListOf<ExtractedTask>()
                     for (batchText in batches) {
-                        val prompt = """Analyze the following text and extract actionable tasks.
-Return ONLY a valid JSON array of objects with keys: "title", "owner", "priority" (LOW, MEDIUM, HIGH).
-Do not include commentary or markdown formatting.
-
-Text:
-$batchText
-
-JSON:"""
+                        val userPrompt = "Extract actionable tasks from this text:\n\n$batchText"
+                        val prompt = PromptBuilder.buildPrompt(model.promptFormat, systemPrompt, userPrompt, model)
                         val raw = llamaCppService.generate(prompt, maxTokens = 300)
                         if (raw != null) {
                             val parsed = parseJsonTasks(raw)

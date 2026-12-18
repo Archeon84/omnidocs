@@ -120,7 +120,9 @@ class StudyExportService @Inject constructor() {
                         append(sourceHtml)
                     }
                 }
-                val tags = card.tags.joinToString(" ")
+                val tags = card.tags
+                    .mapNotNull { sanitizeTsvTag(it) }
+                    .joinToString(" ")
 
                 appendLine("$front\t$back\t$tags")
             }
@@ -139,6 +141,7 @@ class StudyExportService @Inject constructor() {
         return try {
             val extension = if (isMarkdown) "md" else "txt"
             val mimeType = if (isMarkdown) "text/markdown" else "text/tab-separated-values"
+            com.omnidocs.app.util.ExportCacheCleaner.pruneStaleExports(context)
             val exportDir = File(context.cacheDir, "exports")
             exportDir.mkdirs()
             val fileName = "${baseFilename}_${System.currentTimeMillis()}.$extension"
@@ -175,7 +178,17 @@ class StudyExportService @Inject constructor() {
         return sanitized
             .replace("\t", " ")
             .replace("\r\n", "<br/>")
+            .replace("\r", "<br/>")
             .replace("\n", "<br/>")
             .replace("\"", "&quot;")
+    }
+
+    internal fun sanitizeTsvTag(rawTag: String): String? {
+        val cleaned = rawTag
+            .replace(Regex("[\\t\\r\\n\\u0000]"), "")
+            .trim()
+            .trimStart('#')
+            .replace(Regex("\\s+"), "_")
+        return cleaned.takeIf { it.isNotBlank() }
     }
 }

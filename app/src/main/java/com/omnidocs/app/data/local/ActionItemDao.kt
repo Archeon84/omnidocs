@@ -80,4 +80,7 @@ interface ActionItemDao {
      */
     @Query("DELETE FROM action_items WHERE noteId = :noteId AND status = 'pending'")
     suspend fun deletePendingActionItemsByNoteId(noteId: String)
+
+    @Query("SELECT DISTINCT noteId FROM action_items WHERE noteId != '' AND status != 'cancelled'")
+    suspend fun getNoteIdsWithActionItemsSync(): List<String>
 }

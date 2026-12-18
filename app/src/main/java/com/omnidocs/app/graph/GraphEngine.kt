@@ -43,6 +43,30 @@ class GraphEngine @Inject constructor(
             "idea", "untitled", "document", "doc", "docs", "test", "demo", "sample",
             "uncategorized", "default"
         )
+
+        private val WIKILINK_REGEX = Regex("""\[\[(.*?)\]\]""")
+        private val MD_LINK_REGEX = Regex("""\[.*?\]\((.*?)\)""")
+        private val JSON_FENCE_START_REGEX = Regex("```json\\s*")
+        private val JSON_FENCE_END_REGEX = Regex("```\\s*")
+
+        private fun countWhitespaceSplitSegments(text: String): Int {
+            if (text.isEmpty()) return 1
+            var count = 1
+            var inWs = false
+            for (i in 0 until text.length) {
+                val c = text[i]
+                val ws = (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\u000B' || c == '\u000C')
+                if (ws) {
+                    if (!inWs) {
+                        count++
+                        inWs = true
+                    }
+                } else {
+                    inWs = false
+                }
+            }
+            return count
+        }
     }
 
     private suspend fun getActiveModel(): ModelInfo? = withContext(Dispatchers.IO) {
@@ -59,18 +83,20 @@ class GraphEngine @Inject constructor(
      */
     suspend fun buildGraph(includeAiEnrichment: Boolean = false): GraphData = withContext(Dispatchers.IO) {
         val notes = repository.getAllNotesSync()
-        val nodeTags = notes.associate { it.id to parseTags(it.tags) }
-        val nodes = notes.map { note ->
-            val wordCount = note.plainText.split("\\s+".toRegex()).size
-            val tags = nodeTags[note.id] ?: emptyList()
-            GraphNode(note.id, note.title, wordCount, tags)
+        val nodeTags = HashMap<String, List<String>>(notes.size * 2)
+        val nodes = ArrayList<GraphNode>(notes.size)
+        for (note in notes) {
+            val tags = parseTags(note.tags)
+            nodeTags[note.id] = tags
+            val wordCount = countWhitespaceSplitSegments(note.plainText)
+            nodes.add(GraphNode(note.id, note.title, wordCount, tags))
         }
 
         if (notes.size < 2) {
             return@withContext GraphData(nodes = nodes, edges = emptyList())
         }
 
-        val edgesMap = mutableMapOf<Pair<String, String>, GraphEdge>()
+        val edgesMap = LinkedHashMap<Pair<String, String>, GraphEdge>()
 
         fun addEdgeIfAbsent(fromId: String, toId: String, label: String, strength: Float) {
             if (fromId == toId) return
@@ -82,74 +108,162 @@ class GraphEngine @Inject constructor(
         }
 
         // ── Tier 1: Explicit Wikilinks & Markdown Links ──────────────────────
-        val notesByTitle = notes.associateBy { it.title.trim().lowercase() }
-        val notesById = notes.associateBy { it.id }
-
+        val notesByTitle = HashMap<String, Note>(notes.size * 2)
+        val notesById = HashMap<String, Note>(notes.size * 2)
         for (note in notes) {
-            val contentToScan = note.content + "\n" + note.plainText
-            // a) Wikilinks: [[Target Title]] or [[Target Title|Display Text]]
-            val wikilinkRegex = Regex("""\[\[(.*?)\]\]""")
-            wikilinkRegex.findAll(contentToScan).forEach { match ->
-                val rawTarget = match.groupValues[1].split("|").firstOrNull()?.trim()?.lowercase() ?: ""
-                val targetNote = notesByTitle[rawTarget] ?: notesById[rawTarget]
-                if (targetNote != null && targetNote.id != note.id) {
-                    addEdgeIfAbsent(note.id, targetNote.id, "links to", 1.0f)
+            notesByTitle[note.title.trim().lowercase()] = note
+            notesById[note.id] = note
+        }
+
+        fun scanLinksInText(noteId: String, text: String) {
+            if (text.contains("[[")) {
+                WIKILINK_REGEX.findAll(text).forEach { match ->
+                    val inner = match.groupValues[1]
+                    val pipeIdx = inner.indexOf('|')
+                    val rawTarget = (if (pipeIdx >= 0) inner.substring(0, pipeIdx) else inner).trim().lowercase()
+                    val targetNote = notesByTitle[rawTarget] ?: notesById[rawTarget]
+                    if (targetNote != null && targetNote.id != noteId) {
+                        addEdgeIfAbsent(noteId, targetNote.id, "links to", 1.0f)
+                    }
                 }
             }
-            // b) Markdown links: [Display](targetId) or [Display](target_title)
-            val mdLinkRegex = Regex("""\[.*?\]\((.*?)\)""")
-            mdLinkRegex.findAll(contentToScan).forEach { match ->
-                val target = match.groupValues[1].trim().lowercase()
-                val targetNote = notesById[target] ?: notesByTitle[target]
-                if (targetNote != null && targetNote.id != note.id) {
-                    addEdgeIfAbsent(note.id, targetNote.id, "links to", 1.0f)
+            if (text.contains("](")) {
+                MD_LINK_REGEX.findAll(text).forEach { match ->
+                    val target = match.groupValues[1].trim().lowercase()
+                    val targetNote = notesById[target] ?: notesByTitle[target]
+                    if (targetNote != null && targetNote.id != noteId) {
+                        addEdgeIfAbsent(noteId, targetNote.id, "links to", 1.0f)
+                    }
                 }
+            }
+        }
+
+        for (note in notes) {
+            scanLinksInText(note.id, note.content)
+            if (note.plainText != note.content) {
+                scanLinksInText(note.id, note.plainText)
             }
         }
 
         // ── Tier 2: Shared Tag Co-Occurrence (Stop-Tag Filtered & Jaccard Gated) ──
-        // Compute corpus document frequency for every tag
-        val tagDocFrequency = mutableMapOf<String, Int>()
-        nodeTags.values.forEach { tagList ->
-            tagList.map { it.lowercase().trim() }.distinct().forEach { t ->
-                tagDocFrequency[t] = (tagDocFrequency[t] ?: 0) + 1
+        // Compute corpus document frequency and normalized non-stop tag lists once per note
+        val noteCount = notes.size
+        val tagDocFrequency = HashMap<String, Int>()
+        val noteCleanTags = Array(noteCount) { emptyList<String>() }
+        val perNoteAllTagsSeen = HashSet<String>()
+
+        for (i in notes.indices) {
+            val rawTags = nodeTags[notes[i].id].orEmpty()
+            if (rawTags.isEmpty()) continue
+            perNoteAllTagsSeen.clear()
+            var cleanList: MutableList<String>? = null
+            for (rawTag in rawTags) {
+                val normalized = rawTag.lowercase().trim()
+                if (perNoteAllTagsSeen.add(normalized)) {
+                    tagDocFrequency[normalized] = (tagDocFrequency[normalized] ?: 0) + 1
+                    if (normalized.isNotEmpty() && normalized !in GENERIC_STOP_TAGS) {
+                        if (cleanList == null) cleanList = ArrayList(rawTags.size)
+                        cleanList.add(normalized)
+                    }
+                }
+            }
+            if (cleanList != null) {
+                noteCleanTags[i] = cleanList
             }
         }
 
+        // Identify broad tags (> 40% of corpus when noteCount >= 5)
+        val broadTags = HashSet<String>()
+        if (noteCount >= 5) {
+            val threshold = noteCount * 0.40f
+            for ((tag, df) in tagDocFrequency) {
+                if (df.toFloat() / noteCount > 0.40f && tag !in GENERIC_STOP_TAGS) {
+                    broadTags.add(tag)
+                }
+            }
+        }
+
+        // Inverted index for non-broad tags (and broad tags only when >= 2 broad tags exist in corpus)
+        val indexBroadTags = broadTags.size >= 2
+        val tagToNoteIndices = HashMap<String, MutableList<Int>>()
+        val noteBroadBitsets = if (!indexBroadTags && broadTags.isNotEmpty()) {
+            val singleBroad = broadTags.first()
+            BooleanArray(noteCount) { idx -> singleBroad in noteCleanTags[idx] }
+        } else null
+        val singleBroadTag = if (noteBroadBitsets != null) broadTags.first() else null
+
         for (i in notes.indices) {
-            val tagsA = nodeTags[notes[i].id].orEmpty()
-                .map { it.lowercase().trim() }
-                .filter { it.isNotBlank() && it !in GENERIC_STOP_TAGS }
-                .toSet()
+            val tags = noteCleanTags[i]
+            for (tag in tags) {
+                if (indexBroadTags || tag !in broadTags) {
+                    tagToNoteIndices.getOrPut(tag) { ArrayList() }.add(i)
+                }
+            }
+        }
+
+        val sharedCounts = IntArray(noteCount)
+        val firstSharedPos = IntArray(noteCount)
+        val touchedNotes = IntArray(noteCount)
+
+        for (i in notes.indices) {
+            val tagsA = noteCleanTags[i]
             if (tagsA.isEmpty()) continue
 
-            for (j in i + 1 until notes.size) {
-                val tagsB = nodeTags[notes[j].id].orEmpty()
-                    .map { it.lowercase().trim() }
-                    .filter { it.isNotBlank() && it !in GENERIC_STOP_TAGS }
-                    .toSet()
-                if (tagsB.isEmpty()) continue
+            var touchedCount = 0
+            var broadPosInA = -1
+            for (tPos in tagsA.indices) {
+                val tag = tagsA[tPos]
+                if (tag == singleBroadTag) {
+                    broadPosInA = tPos
+                    continue
+                }
+                val posting = tagToNoteIndices[tag] ?: continue
+                for (p in posting.size - 1 downTo 0) {
+                    val j = posting[p]
+                    if (j <= i) break
+                    if (sharedCounts[j] == 0) {
+                        touchedNotes[touchedCount++] = j
+                        firstSharedPos[j] = tPos
+                    }
+                    sharedCounts[j]++
+                }
+            }
 
-                val shared = tagsA.intersect(tagsB)
-                if (shared.isEmpty()) continue
+            if (touchedCount == 0) continue
 
-                val union = tagsA.union(tagsB)
-                val jaccard = shared.size.toFloat() / union.size.toFloat()
+            val hasBroadInA = broadPosInA >= 0
+            val aId = notes[i].id
+            val aSize = tagsA.size
 
-                // Gating logic:
-                // 1. Two or more specific non-stop tags shared -> strong connection
-                // 2. Exactly one non-stop tag shared -> connect only if tag is not a high-frequency hub
-                //    (present in > 40% of notes when notes >= 5) AND tag sets are focused (Jaccard >= 0.33)
-                val isBroadTag = notes.size >= 5 && shared.all { (tagDocFrequency[it] ?: 0).toFloat() / notes.size > 0.40f }
+            for (k in 0 until touchedCount) {
+                val j = touchedNotes[k]
+                var sCount = sharedCounts[j]
+                var firstPos = firstSharedPos[j]
+                sharedCounts[j] = 0
 
-                if (shared.size >= 2) {
-                    val label = "shares #${shared.first()}" + if (shared.size > 1) " (+${shared.size - 1})" else ""
-                    val strength = (0.55f + 0.20f * jaccard + (shared.size - 1) * 0.05f).coerceAtMost(0.85f)
-                    addEdgeIfAbsent(notes[i].id, notes[j].id, label, strength)
-                } else if (shared.size == 1 && !isBroadTag && (jaccard >= 0.33f || (tagsA.size <= 2 && tagsB.size <= 2))) {
-                    val sharedTag = shared.first()
-                    val strength = (0.50f + 0.20f * jaccard).coerceIn(0.50f, 0.70f)
-                    addEdgeIfAbsent(notes[i].id, notes[j].id, "shares #$sharedTag", strength)
+                if (hasBroadInA && noteBroadBitsets!![j]) {
+                    sCount++
+                    if (broadPosInA < firstPos) {
+                        firstPos = broadPosInA
+                    }
+                }
+
+                val bSize = noteCleanTags[j].size
+                val unionSize = aSize + bSize - sCount
+                val jaccard = sCount.toFloat() / unionSize.toFloat()
+
+                if (sCount >= 2) {
+                    val firstTag = tagsA[firstPos]
+                    val label = "shares #$firstTag (+${sCount - 1})"
+                    val strength = (0.55f + 0.20f * jaccard + (sCount - 1) * 0.05f).coerceAtMost(0.85f)
+                    addEdgeIfAbsent(aId, notes[j].id, label, strength)
+                } else if (sCount == 1) {
+                    val sharedTag = tagsA[firstPos]
+                    val isBroadTag = noteCount >= 5 && (tagDocFrequency[sharedTag] ?: 0).toFloat() / noteCount > 0.40f
+                    if (!isBroadTag && (jaccard >= 0.33f || (aSize <= 2 && bSize <= 2))) {
+                        val strength = (0.50f + 0.20f * jaccard).coerceIn(0.50f, 0.70f)
+                        addEdgeIfAbsent(aId, notes[j].id, "shares #$sharedTag", strength)
+                    }
                 }
             }
         }
@@ -234,9 +348,12 @@ class GraphEngine @Inject constructor(
      * Parse tags JSON string into a list.
      */
     private fun parseTags(tagsJson: String): List<String> {
+        if (tagsJson.isBlank() || tagsJson == "[]") return emptyList()
         return try {
             val arr = JSONArray(tagsJson)
-            (0 until arr.length()).map { arr.getString(it) }
+            val len = arr.length()
+            if (len == 0) emptyList()
+            else List(len) { arr.getString(it) }
         } catch (_: Exception) {
             emptyList()
         }
@@ -244,83 +361,183 @@ class GraphEngine @Inject constructor(
 
     /**
      * Find candidate pairs by BM25 relevance scoring.
-     * For each note, extracts signature terms scored by TF-IDF and scores all other notes.
+     * For each note, extracts signature terms scored by TF-IDF and scores matching notes
+     * via an inverted term-to-document index.
      * Enforces strict topical gates: rejects spurious single-word overlaps and noise.
      */
     private fun findCandidatePairs(
         notes: List<Note>,
         maxPairs: Int
     ): List<Triple<Note, Note, Float>> {
-        val tokenized = notes.map { Bm25Scorer.tokenize(it.plainText) }
-        val idf = Bm25Scorer.computeIdf(tokenized)
-        val avgDocLength = tokenized.map { it.size }.average().toFloat().coerceAtLeast(1f)
-        val notesById = notes.associateBy { it.id }
+        val noteCount = notes.size
+        val tokenized = ArrayList<List<String>>(noteCount)
+        val noteTermFreqs = ArrayList<LinkedHashMap<String, Int>>(noteCount)
+        val docFrequency = HashMap<String, Int>()
+        var totalTokens = 0
+
+        for (note in notes) {
+            val tokens = Bm25Scorer.tokenize(note.plainText)
+            tokenized.add(tokens)
+            totalTokens += tokens.size
+            val freqs = LinkedHashMap<String, Int>(tokens.size)
+            for (term in tokens) {
+                val prev = freqs[term]
+                if (prev == null) {
+                    freqs[term] = 1
+                    docFrequency[term] = (docFrequency[term] ?: 0) + 1
+                } else {
+                    freqs[term] = prev + 1
+                }
+            }
+            noteTermFreqs.add(freqs)
+        }
+
+        val nFloat = noteCount.toFloat()
+        val idf = HashMap<String, Float>(docFrequency.size * 2)
+        for ((term, df) in docFrequency) {
+            idf[term] = kotlin.math.ln((nFloat - df + 0.5f) / (df + 0.5f) + 1f)
+        }
+
+        val avgDocLength = (totalTokens.toFloat() / noteCount.coerceAtLeast(1)).coerceAtLeast(1f)
 
         // Score terms by TF-IDF if corpus is large enough (> 3 notes), or by frequency for small corpora
-        val noteTopTerms = tokenized.map { tokens ->
-            if (notes.size <= 3) {
-                Bm25Scorer.topTerms(tokens, n = 8)
+        val noteTopTerms = ArrayList<List<String>>(noteCount)
+        for (freqs in noteTermFreqs) {
+            if (noteCount <= 3) {
+                noteTopTerms.add(
+                    freqs.entries
+                        .sortedByDescending { it.value }
+                        .take(8)
+                        .map { it.key }
+                )
             } else {
-                Bm25Scorer.topTermsByIdf(tokens, idf, n = 8).ifEmpty {
-                    Bm25Scorer.topTerms(tokens, n = 8)
+                val byIdf = freqs.entries
+                    .mapNotNull { (term, count) ->
+                        val score = count * (idf[term] ?: 0f)
+                        if (score > 0f) term to score else null
+                    }
+                    .sortedByDescending { it.second }
+                    .take(8)
+                    .map { it.first }
+                if (byIdf.isNotEmpty()) {
+                    noteTopTerms.add(byIdf)
+                } else {
+                    noteTopTerms.add(
+                        freqs.entries
+                            .sortedByDescending { it.value }
+                            .take(8)
+                            .map { it.key }
+                    )
                 }
             }
         }
-        val noteTermFreqs = tokenized.map { tokens ->
-            tokens.groupBy { it }.mapValues { it.value.size }
+
+        // Inverted index with precomputed BM25 term contributions:
+        // contrib(term, j) = idf[term] * ((tf * (K1 + 1)) / (tf + K1 * (1 - B + B * docLen[j] / avgDocLen)))
+        val safeAvgLength = if (avgDocLength > 0f) avgDocLength else 1f
+        val k1 = 1.5f
+        val b = 0.75f
+        val k1Plus1 = k1 + 1f
+        val oneMinusB = 1f - b
+
+        class TermPosting {
+            var size = 0
+            var docIds = IntArray(4)
+            var contribs = FloatArray(4)
+            fun add(docId: Int, contrib: Float) {
+                if (size == docIds.size) {
+                    val newCap = docIds.size * 2
+                    docIds = docIds.copyOf(newCap)
+                    contribs = contribs.copyOf(newCap)
+                }
+                docIds[size] = docId
+                contribs[size] = contrib
+                size++
+            }
         }
 
-        val seen = mutableSetOf<Pair<String, String>>()
-        val pairs = mutableListOf<Triple<String, String, Float>>()
+        val termToPostings = HashMap<String, TermPosting>(docFrequency.size * 2)
+        for (j in notes.indices) {
+            val docLen = tokenized[j].size
+            val docNormBase = k1 * (oneMinusB + b * docLen / safeAvgLength)
+            for ((term, tf) in noteTermFreqs[j]) {
+                val termIdf = idf[term] ?: continue
+                val tfNorm = (tf * k1Plus1) / (tf + docNormBase)
+                val contrib = termIdf * tfNorm
+                termToPostings.getOrPut(term) { TermPosting() }.add(j, contrib)
+            }
+        }
+
+        // Unordered pair seen bitset indexed by (minIdx * noteCount + maxIdx)
+        val seenPairs = java.util.BitSet(noteCount * noteCount)
+        val pairs = ArrayList<Triple<Int, Int, Float>>()
 
         // Calibrated BM25 floor: single common words score ~0.5 - 1.2 in small corpora.
         // True semantic relevance in normal corpora requires multiple term co-occurrences or score >= 2.2.
-        val minScoreThreshold = if (notes.size <= 3) 0.5f else 2.2f
+        val minScoreThreshold = if (noteCount <= 3) 0.5f else 2.2f
+
+        val matchCounts = IntArray(noteCount)
+        val bm25Accum = FloatArray(noteCount)
+        val touchedDocs = IntArray(noteCount)
 
         for (i in notes.indices) {
             val queryTerms = noteTopTerms[i]
             if (queryTerms.isEmpty()) continue
 
-            for (j in notes.indices) {
-                if (i == j) continue
-                val pairKey = if (notes[i].id < notes[j].id)
-                    notes[i].id to notes[j].id else notes[j].id to notes[i].id
-                if (pairKey in seen) continue
+            var touchedCount = 0
+            for (term in queryTerms) {
+                val posting = termToPostings[term] ?: continue
+                val pSize = posting.size
+                val pDocs = posting.docIds
+                val pContribs = posting.contribs
+                for (p in 0 until pSize) {
+                    val j = pDocs[p]
+                    if (j == i) continue
+                    if (matchCounts[j] == 0) {
+                        touchedDocs[touchedCount++] = j
+                        bm25Accum[j] = pContribs[p]
+                    } else {
+                        bm25Accum[j] += pContribs[p]
+                    }
+                    matchCounts[j]++
+                }
+            }
 
-                val docFreqs = noteTermFreqs[j]
-                val matchedTerms = queryTerms.count { it in docFreqs }
-                if (matchedTerms == 0) continue
+            if (touchedCount == 0) continue
 
-                val score = Bm25Scorer.score(
-                    queryTerms = queryTerms,
-                    docTermFreqs = docFreqs,
-                    docLength = tokenized[j].size,
-                    avgDocLength = avgDocLength,
-                    idf = idf
-                )
+            val idI = notes[i].id
+            for (k in 0 until touchedCount) {
+                val j = touchedDocs[k]
+                val matchedTerms = matchCounts[j]
+                val score = bm25Accum[j]
+                matchCounts[j] = 0
+                bm25Accum[j] = 0f
 
-                // Precision gate:
-                // For small corpora (<= 3 notes), score >= 0.5 with at least 1 matched term
-                // For realistic corpora (> 3 notes), score >= 2.2 with at least 2 distinct matched terms, OR score >= 3.5
-                val qualifies = if (notes.size <= 3) {
+                val minIdx = if (i < j) i else j
+                val maxIdx = if (i < j) j else i
+                val bitIdx = minIdx * noteCount + maxIdx
+                if (seenPairs.get(bitIdx)) continue
+
+                val qualifies = if (noteCount <= 3) {
                     score >= minScoreThreshold && matchedTerms >= 1
                 } else {
                     (score >= minScoreThreshold && matchedTerms >= 2) || (score >= 3.5f)
                 }
 
                 if (qualifies) {
-                    pairs.add(Triple(pairKey.first, pairKey.second, score))
-                    seen.add(pairKey)
+                    val idJ = notes[j].id
+                    val idxA = if (idI < idJ) i else j
+                    val idxB = if (idI < idJ) j else i
+                    pairs.add(Triple(idxA, idxB, score))
+                    seenPairs.set(bitIdx)
                 }
             }
         }
 
         return pairs.sortedByDescending { it.third }
             .take(maxPairs)
-            .mapNotNull { (idA, idB, score) ->
-                val a = notesById[idA]
-                val b = notesById[idB]
-                if (a != null && b != null) Triple(a, b, score) else null
+            .map { (idxA, idxB, score) ->
+                Triple(notes[idxA], notes[idxB], score)
             }
     }
 
@@ -352,7 +569,7 @@ class GraphEngine @Inject constructor(
 
     private fun parseConnections(json: String): List<Map<String, Any?>> {
         return try {
-            val jsonStr = json.replace(Regex("```json\\s*"), "").replace(Regex("```\\s*"), "").trim()
+            val jsonStr = json.replace(JSON_FENCE_START_REGEX, "").replace(JSON_FENCE_END_REGEX, "").trim()
             val arr = JSONArray(jsonStr)
             (0 until arr.length()).map { i ->
                 val obj = arr.getJSONObject(i)
@@ -371,29 +588,44 @@ class GraphEngine @Inject constructor(
         notes: List<Note>,
         edges: List<GraphEdge>
     ) {
-        val notesById = notes.associateBy { it.id }
+        val notesById = HashMap<String, Note>(notes.size * 2)
         for (note in notes) {
-            val related = edges.filter { it.from == note.id || it.to == note.id }
-                .map { edge ->
+            notesById[note.id] = note
+        }
+        val edgesByNote = HashMap<String, MutableList<GraphEdge>>(notes.size * 2)
+        for (edge in edges) {
+            edgesByNote.getOrPut(edge.from) { ArrayList() }.add(edge)
+            edgesByNote.getOrPut(edge.to) { ArrayList() }.add(edge)
+        }
+        for (note in notes) {
+            val noteEdges = edgesByNote[note.id]
+            val relatedJson = if (noteEdges.isNullOrEmpty()) {
+                "[]"
+            } else {
+                val arr = JSONArray()
+                for (edge in noteEdges) {
                     val targetId = if (edge.from == note.id) edge.to else edge.from
                     val targetTitle = notesById[targetId]?.title ?: ""
-                    JSONObject().apply {
-                        put("noteId", targetId)
-                        put("title", targetTitle)
-                        put("label", edge.label)
-                        put("strength", edge.strength)
-                    }
+                    val obj = JSONObject()
+                    obj.put("noteId", targetId)
+                    obj.put("title", targetTitle)
+                    obj.put("label", edge.label)
+                    obj.put("strength", edge.strength)
+                    arr.put(obj)
                 }
-            val updated = note.copy(relatedNotes = JSONArray(related).toString())
-            if (updated.relatedNotes != note.relatedNotes) {
-                repository.updateNoteMetadataOnly(updated)
+                arr.toString()
+            }
+            if (relatedJson != note.relatedNotes) {
+                repository.updateNoteMetadataOnly(note.copy(relatedNotes = relatedJson))
             }
         }
 
         // Persist all unique edges to the encrypted note_links Room table,
         // and reconcile stale rule-generated links so removed connections don't linger forever
         val now = System.currentTimeMillis()
-        val linkEntities = edges.map { edge ->
+        val linkEntities = ArrayList<NoteLinkEntity>(edges.size)
+        val activeRuleIds = ArrayList<String>()
+        for (edge in edges) {
             val linkType = when {
                 edge.label.contains("contradict", ignoreCase = true) -> "contradicts"
                 edge.label.contains("support", ignoreCase = true) -> "supports"
@@ -401,17 +633,23 @@ class GraphEngine @Inject constructor(
                 edge.label.contains("link", ignoreCase = true) -> "references"
                 else -> "related"
             }
-            NoteLinkEntity(
-                id = "${edge.from}_${edge.to}",
-                sourceNoteId = edge.from,
-                targetNoteId = edge.to,
-                linkType = linkType,
-                confidence = edge.strength,
-                createdBy = if (edge.label == "links to") "user" else "rule",
-                createdAt = now
+            val createdBy = if (edge.label == "links to") "user" else "rule"
+            val id = "${edge.from}_${edge.to}"
+            if (createdBy == "rule") {
+                activeRuleIds.add(id)
+            }
+            linkEntities.add(
+                NoteLinkEntity(
+                    id = id,
+                    sourceNoteId = edge.from,
+                    targetNoteId = edge.to,
+                    linkType = linkType,
+                    confidence = edge.strength,
+                    createdBy = createdBy,
+                    createdAt = now
+                )
             )
         }
-        val activeRuleIds = linkEntities.filter { it.createdBy == "rule" }.map { it.id }
         try {
             if (activeRuleIds.isNotEmpty()) {
                 noteLinkDao.deleteStaleRuleLinks(activeRuleIds)

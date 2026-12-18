@@ -9,12 +9,12 @@ import org.mockito.Mockito.*
 class ModelResolverTest {
 
     private val qwenModel = ModelInfo(
-        id = "qwen_2_5_0_5b",
-        name = "Qwen 2.5 0.5B",
+        id = "noteflow_qwen3_5_0_8b",
+        name = "NoteFlow Qwen 3.5 0.8B",
         description = "Light",
-        size = "350MB",
-        downloadUrl = "http://example.com/qwen",
-        fileName = "qwen.task",
+        size = "754MB",
+        downloadUrl = "http://example.com/noteflow",
+        fileName = "noteflow-qwen3.5-0.8b-rag-v4.litertlm",
         minRamGb = 3,
         isDownloaded = true
     )
@@ -35,13 +35,13 @@ class ModelResolverTest {
         val modelPrefs = mock(ModelPreferences::class.java)
         val downloadMgr = mock(ModelDownloadManager::class.java)
 
-        `when`(modelPrefs.selectedModelId).thenReturn(flowOf("qwen_2_5_0_5b"))
+        `when`(modelPrefs.selectedModelId).thenReturn(flowOf("noteflow_qwen3_5_0_8b"))
         `when`(modelPrefs.getDefaultModelId()).thenReturn("gemma_4_e2b")
         `when`(downloadMgr.getDownloadedModels()).thenReturn(listOf(qwenModel, gemmaModel))
 
         val resolved = resolveActiveModel(modelPrefs, downloadMgr)
         assertNotNull(resolved)
-        assertEquals("qwen_2_5_0_5b", resolved?.id)
+        assertEquals("noteflow_qwen3_5_0_8b", resolved?.id)
     }
 
     @Test
@@ -50,12 +50,12 @@ class ModelResolverTest {
         val downloadMgr = mock(ModelDownloadManager::class.java)
 
         `when`(modelPrefs.selectedModelId).thenReturn(flowOf("missing_model"))
-        `when`(modelPrefs.getDefaultModelId()).thenReturn("qwen_2_5_0_5b")
+        `when`(modelPrefs.getDefaultModelId()).thenReturn("noteflow_qwen3_5_0_8b")
         `when`(downloadMgr.getDownloadedModels()).thenReturn(listOf(qwenModel))
 
         val resolved = resolveActiveModel(modelPrefs, downloadMgr)
         assertNotNull(resolved)
-        assertEquals("qwen_2_5_0_5b", resolved?.id)
+        assertEquals("noteflow_qwen3_5_0_8b", resolved?.id)
     }
 
     @Test
@@ -65,12 +65,12 @@ class ModelResolverTest {
 
         `when`(modelPrefs.selectedModelId).thenReturn(flowOf("missing_model"))
         `when`(modelPrefs.getDefaultModelId()).thenReturn("gemma_4_e2b")
-        // Only Qwen is downloaded
+        // Only NoteFlow Qwen 3.5 is downloaded
         `when`(downloadMgr.getDownloadedModels()).thenReturn(listOf(qwenModel))
 
         val resolved = resolveActiveModel(modelPrefs, downloadMgr)
         assertNotNull(resolved)
-        assertEquals("qwen_2_5_0_5b", resolved?.id)
+        assertEquals("noteflow_qwen3_5_0_8b", resolved?.id)
     }
 
     @Test
@@ -78,8 +78,8 @@ class ModelResolverTest {
         val modelPrefs = mock(ModelPreferences::class.java)
         val downloadMgr = mock(ModelDownloadManager::class.java)
 
-        `when`(modelPrefs.selectedModelId).thenReturn(flowOf("qwen_2_5_0_5b"))
-        `when`(modelPrefs.getDefaultModelId()).thenReturn("qwen_2_5_0_5b")
+        `when`(modelPrefs.selectedModelId).thenReturn(flowOf("noteflow_qwen3_5_0_8b"))
+        `when`(modelPrefs.getDefaultModelId()).thenReturn("noteflow_qwen3_5_0_8b")
         `when`(downloadMgr.getDownloadedModels()).thenReturn(emptyList())
 
         val resolved = resolveActiveModel(modelPrefs, downloadMgr)

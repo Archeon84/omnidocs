@@ -58,4 +58,99 @@ class LiteRtModelPolicyTest {
             )
         )
     }
+
+    @Test
+    fun resolveEffectiveContextTokens_respectsPreferredModelContextCap() {
+        val effective = LiteRtModelPolicy.resolveEffectiveContextTokens(
+            ramBudgetTokens = 8192,
+            modelMaxContextTokens = 32768,
+            preferredMaxContextTokens = 4096
+        )
+        assertEquals(4096, effective)
+    }
+
+    @Test
+    fun liteRtPromptParser_extractsChatMlSystemAndThinkingPrefill() {
+        val qwen = ModelInfo(
+            id = "noteflow_qwen3_5_0_8b",
+            name = "NoteFlow Qwen 3.5 0.8B",
+            description = "",
+            size = "",
+            downloadUrl = "",
+            fileName = "",
+            promptFormat = PromptFormat.CHATML,
+            isThinkingModel = true
+        )
+        val raw = PromptBuilder.buildPrompt(
+            PromptFormat.CHATML,
+            "You are NoteFlow.",
+            "Sources:\n[Source 1]\n\nQuestion: What is the deadline?",
+            qwen
+        )
+        val parsed = LiteRtPromptParser.parse(raw)
+        assertEquals("You are NoteFlow.", parsed.systemInstruction)
+        assertTrue(parsed.history.isEmpty())
+        assertEquals("Sources:\n[Source 1]\n\nQuestion: What is the deadline?", parsed.userMessage)
+        assertTrue(parsed.disableThinking)
+    }
+
+    @Test
+    fun liteRtPromptParser_extractsChatMlMultiTurnHistory() {
+        val qwen = ModelInfo(
+            id = "noteflow_qwen3_5_0_8b",
+            name = "NoteFlow Qwen 3.5 0.8B",
+            description = "",
+            size = "",
+            downloadUrl = "",
+            fileName = "",
+            promptFormat = PromptFormat.CHATML,
+            isThinkingModel = true
+        )
+        val raw = PromptBuilder.buildMultiTurnPrompt(
+            format = PromptFormat.CHATML,
+            systemPrompt = "Be concise.",
+            messages = listOf(
+                "user" to "Hi",
+                "assistant" to "Hello!",
+                "user" to "Summarize my notes."
+            ),
+            model = qwen
+        )
+        val parsed = LiteRtPromptParser.parse(raw)
+        assertEquals("Be concise.", parsed.systemInstruction)
+        assertEquals(listOf("user" to "Hi", "assistant" to "Hello!"), parsed.history)
+        assertEquals("Summarize my notes.", parsed.userMessage)
+        assertTrue(parsed.disableThinking)
+    }
+
+    @Test
+    fun liteRtPromptParser_extractsGemmaPromptCleanly() {
+        val raw = PromptBuilder.buildPrompt(PromptFormat.GEMMA, "System.", "User question.")
+        val parsed = LiteRtPromptParser.parse(raw)
+        assertEquals(null, parsed.systemInstruction)
+        assertTrue(parsed.history.isEmpty())
+        assertEquals("System.\n\nUser question.", parsed.userMessage)
+        assertFalse(parsed.disableThinking)
+    }
+
+    @Test
+    fun liteRtPromptParser_extractsGemmaMultiTurnHistory() {
+        val raw = PromptBuilder.buildMultiTurnPrompt(
+            format = PromptFormat.GEMMA,
+            systemPrompt = "System.",
+            messages = listOf(
+                "user" to "First?",
+                "assistant" to "First answer.",
+                "user" to "Second?"
+            )
+        )
+        val parsed = LiteRtPromptParser.parse(raw)
+        assertEquals(null, parsed.systemInstruction)
+        assertEquals(
+            listOf("user" to "System.\n\nFirst?", "assistant" to "First answer."),
+            parsed.history
+        )
+        assertEquals("Second?", parsed.userMessage)
+        assertFalse(parsed.disableThinking)
+    }
 }

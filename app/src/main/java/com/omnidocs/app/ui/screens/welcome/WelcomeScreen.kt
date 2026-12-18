@@ -331,7 +331,7 @@ private fun WelcomeFeaturesShowcasePage(
             icon = Icons.Default.SmartToy,
             iconTint = MaterialTheme.colorScheme.primary,
             title = "On-Device LLM Intelligence",
-            description = "Run Google Gemma 4 models directly on your hardware for Q&A, automatic summaries, and key insight extraction without cloud latency or subscription."
+            description = "Run NoteFlow Qwen 3.5 and Google Gemma 4 models directly on your hardware for Q&A, automatic summaries, and key insight extraction without cloud latency or subscription."
         )
 
         Spacer(modifier = Modifier.height(10.dp))

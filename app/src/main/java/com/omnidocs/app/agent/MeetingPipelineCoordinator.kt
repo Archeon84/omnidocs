@@ -120,10 +120,11 @@ class MeetingPipelineCoordinator @Inject constructor(
             val noteId = UUID.randomUUID().toString()
             val recordingId = UUID.randomUUID().toString()
 
-            // Escape user/LLM text before embedding in stored HTML: a title
-            // with '<' or unbalanced LLM tags used to corrupt note rendering.
+            // Render summary through MarkdownCodec (HTML-sanitized) and escape user text
+            // before embedding in stored HTML.
+            val summaryHtml = com.omnidocs.app.util.MarkdownCodec.markdownToHtml(summaryText)
             val combinedHtml = "<h2>${sanitizeForHtml(meetingTitle)}</h2>" +
-                "<p>$summaryText</p><hr/><h3>Transcript</h3>" +
+                "$summaryHtml<hr/><h3>Transcript</h3>" +
                 "<p>${sanitizeForHtml(fullNormalizedText).replace("\n", "<br/>")}</p>"
             val noteEntity = NoteEntity(
                 id = noteId,

@@ -30,9 +30,6 @@ class EmbeddingEngine @Inject constructor() {
     private var modelLoaded = false
 
     @Volatile
-    private var isLoadingModel = false
-
-    @Volatile
     private var cachedDim = 0
 
     private val modelMutex = Mutex()
@@ -40,11 +37,6 @@ class EmbeddingEngine @Inject constructor() {
     fun isNativeLibLoaded(): Boolean = true
 
     suspend fun load(modelPath: String): Boolean {
-        if (isLoadingModel) {
-            Log.w(TAG, "load already in progress, skipping")
-            return false
-        }
-        isLoadingModel = true
         return try {
             modelMutex.withLock {
                 if (modelLoaded && engine?.isInitialized() == true) {
@@ -86,8 +78,6 @@ class EmbeddingEngine @Inject constructor() {
         } catch (e: Throwable) {
             Log.e(TAG, "Error loading embedding model", e)
             false
-        } finally {
-            isLoadingModel = false
         }
     }
 

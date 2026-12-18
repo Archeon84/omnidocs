@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.util.Log
 import com.omnidocs.app.data.local.ActionItemDao
+import com.omnidocs.app.security.SecurityPreferences
 import com.omnidocs.app.widget.OmniDocsWidgetManager
 import dagger.hilt.EntryPoint
 import dagger.hilt.InstallIn
@@ -18,6 +19,7 @@ import kotlinx.coroutines.launch
 @InstallIn(SingletonComponent::class)
 interface TaskActionEntryPoint {
     fun actionItemDao(): ActionItemDao
+    fun securityPreferences(): SecurityPreferences
 }
 
 /**
@@ -43,6 +45,11 @@ class TaskActionReceiver : BroadcastReceiver() {
                         context.applicationContext,
                         TaskActionEntryPoint::class.java
                     )
+                    // Refuse unauthenticated task mutations from notification actions when App Lock is enabled
+                    if (entryPoint.securityPreferences().isAppLockEnabled.value) {
+                        Log.w("TaskActionReceiver", "Blocked notification task mutation while App Lock is enabled")
+                        return@launch
+                    }
                     val actionItemDao = entryPoint.actionItemDao()
                     val now = System.currentTimeMillis()
                     actionItemDao.completeActionItem(

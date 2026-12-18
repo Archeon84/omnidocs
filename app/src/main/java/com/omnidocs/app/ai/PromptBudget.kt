@@ -39,6 +39,48 @@ object PromptBudget {
     /** Fixed overhead estimate for template wrappers (ChatML/Phi-4 headers). */
     private const val TEMPLATE_OVERHEAD_TOKENS = 120
 
+    /**
+     * Model-tailored RAG prompt budget configuration.
+     * [COMPACT_SUB_1B] tunes NoteFlow Qwen 3.5 0.8B to 4K context with tight,
+     * high-signal evidence (max 5 sources x 1,400 chars) for fast prefill and
+     * higher citation precision.
+     */
+    data class BudgetConfig(
+        val maxPromptTokens: Int = MAX_PROMPT_TOKENS,
+        val generationReserve: Int = MAX_GENERATION_RESERVE,
+        val maxSourceChars: Int = MAX_SOURCE_CHARS,
+        val maxSources: Int = MAX_SOURCES,
+        val maxNoteChars: Int = 24000,
+        val maxHistoryChars: Int = 400
+    ) {
+        companion object {
+            val STANDARD = BudgetConfig()
+            val COMPACT_SUB_1B = BudgetConfig(
+                maxPromptTokens = 4096 - 1024,
+                generationReserve = 1024,
+                maxSourceChars = 1400,
+                maxSources = 5,
+                maxNoteChars = 9000,
+                maxHistoryChars = 280
+            )
+        }
+    }
+
+    fun forModel(model: ModelInfo?, effectiveContextTokens: Int? = null): BudgetConfig {
+        val base = if (model?.ragPromptProfile == RagPromptProfile.COMPACT_SUB_1B) {
+            BudgetConfig.COMPACT_SUB_1B
+        } else {
+            BudgetConfig.STANDARD
+        }
+        val effectiveCtx = effectiveContextTokens ?: model?.preferredMaxContextTokens
+        if (effectiveCtx == null || effectiveCtx <= 0) return base
+        val clampedPromptTokens = minOf(
+            base.maxPromptTokens,
+            (effectiveCtx - base.generationReserve).coerceAtLeast(512)
+        )
+        return base.copy(maxPromptTokens = clampedPromptTokens)
+    }
+
     fun estimateTokens(chars: Int): Int = (chars / CHARS_PER_TOKEN) + 1
 
     data class EvidenceSource(
@@ -109,12 +151,13 @@ object PromptBudget {
         query: String,
         sources: List<EvidenceSource>,
         systemPrompt: String,
-        conversationHistory: List<Pair<String, String>> = emptyList()
+        conversationHistory: List<Pair<String, String>> = emptyList(),
+        config: BudgetConfig = BudgetConfig.STANDARD
     ): BudgetedPrompt {
         val historyStr = if (conversationHistory.isNotEmpty()) {
             val recent = conversationHistory.takeLast(2)
             val formatted = recent.joinToString("\n") { (role, text) ->
-                "${if (role == "user") "User" else "Assistant"}: ${truncateAtSentenceBoundary(text, 400)}"
+                "${if (role == "user") "User" else "Assistant"}: ${truncateAtSentenceBoundary(text, config.maxHistoryChars)}"
             }
             "Prior conversation:\n$formatted\n\n"
         } else ""
@@ -125,14 +168,14 @@ object PromptBudget {
             estimateTokens("Sources:\n".length) +
             estimateTokens(tail.length) +
             TEMPLATE_OVERHEAD_TOKENS
-        var remaining = MAX_PROMPT_TOKENS - overhead
+        var remaining = config.maxPromptTokens - overhead
 
         // 1. Budget and truncate sources in best-first priority order
         val selectedSources = mutableListOf<EvidenceSource>()
         var truncated = false
 
         for ((index, source) in sources.withIndex()) {
-            if (selectedSources.size >= MAX_SOURCES) {
+            if (selectedSources.size >= config.maxSources) {
                 truncated = true
                 break
             }
@@ -144,9 +187,9 @@ object PromptBudget {
                 truncated = true
                 break
             }
-            var text = if (source.text.length > MAX_SOURCE_CHARS) {
+            var text = if (source.text.length > config.maxSourceChars) {
                 truncated = true
-                truncateAtSentenceBoundary(source.text, MAX_SOURCE_CHARS)
+                truncateAtSentenceBoundary(source.text, config.maxSourceChars)
             } else {
                 source.text
             }
@@ -209,7 +252,8 @@ object PromptBudget {
         noteContent: String,
         question: String,
         systemPrompt: String,
-        maxNoteChars: Int = 24000
+        maxNoteChars: Int = 24000,
+        config: BudgetConfig = BudgetConfig.STANDARD
     ): String {
         val tail = "\n\nQuestion: $question"
         val overhead = estimateTokens(systemPrompt.length) +
@@ -217,10 +261,11 @@ object PromptBudget {
             estimateTokens(tail.length) +
             TEMPLATE_OVERHEAD_TOKENS
         // Note prose averages ~3.8-4.0 chars/token; a 3.5 multiplier guarantees
-        // ~24,000 characters (~5,000 words) comfortably fits the 6,912 token prompt budget.
-        val allowedNoteChars = (((MAX_PROMPT_TOKENS - overhead) * 3.5f).toInt())
+        // the note body comfortably fits the prompt token budget.
+        val effectiveCap = minOf(maxNoteChars, config.maxNoteChars)
+        val allowedNoteChars = (((config.maxPromptTokens - overhead) * 3.5f).toInt())
             .coerceAtLeast(0)
-            .coerceAtMost(maxNoteChars)
+            .coerceAtMost(effectiveCap)
         val note = if (noteContent.length > allowedNoteChars) {
             truncateAtSentenceBoundary(noteContent, allowedNoteChars)
         } else {

@@ -28,9 +28,14 @@ class ModelPreferences @Inject constructor(
         return deviceCapabilityManager?.getDefaultModelId() ?: DEFAULT_MODEL_ID
     }
 
-    /** The currently selected model ID. Defaults to qwen_2_5_0_5b on <6GB RAM, or gemma_4_e2b on >=6GB RAM. */
+    /** The currently selected model ID. Defaults to noteflow_qwen3_5_0_8b on <6GB RAM, or gemma_4_e2b on >=6GB RAM. */
     val selectedModelId: Flow<String> = context.modelDataStore.data.map { prefs ->
-        prefs[selectedModelKey] ?: getDefaultModelId()
+        val stored = prefs[selectedModelKey]
+        if (stored == null || stored == LEGACY_QWEN_0_5B_ID) {
+            getDefaultModelId()
+        } else {
+            stored
+        }
     }
 
     suspend fun setSelectedModelId(id: String) {
@@ -110,5 +115,6 @@ class ModelPreferences @Inject constructor(
     companion object {
         const val DEFAULT_MODEL_ID = DeviceCapabilityManager.DEFAULT_HIGH_RAM_MODEL_ID
         const val LOW_RAM_MODEL_ID = DeviceCapabilityManager.DEFAULT_LOW_RAM_MODEL_ID
+        private const val LEGACY_QWEN_0_5B_ID = "qwen_2_5_0_5b"
     }
 }

@@ -184,34 +184,48 @@ class NoteIntelligenceService @Inject constructor(
         if (!isAnyModelDownloaded()) {
             return generateRuleBasedNoteAnswer(noteContent, question)
         }
-        val langInstruction = if (language != "en") "\nEnsure your answer is written in $language language." else ""
+        val model = getActiveModel()
+        val budgetConfig = PromptBudget.forModel(model)
+        val langInstruction = if (language != "en") "\nWrite your answer in $language." else ""
 
-        val systemPrompt = "You are a helpful assistant that answers questions about a note's content.\n\n" +
-            "Rules:\n" +
-            "• Base your answer ONLY on the information provided in the note\n" +
-            "• Output a single direct, concise answer\n" +
-            "• Do NOT include thinking tags (think...), internal chain of thought, reasoning steps, or internal monologue\n" +
-            "• Do NOT repeat the question, generate multiple answer versions, or simulate conversation turns\n" +
-            "• If the note only partially covers the question, answer what is present and say what is missing\n" +
-            "• Only when the note contains nothing relevant, state clearly: \"The note does not contain information to answer this question.\"$langInstruction"
+        val systemPrompt = if (model?.ragPromptProfile == RagPromptProfile.COMPACT_SUB_1B) {
+            "You are NoteFlow, an offline grounded note assistant.\n" +
+                "Answer directly and concisely using ONLY facts stated in the <note> block.\n" +
+                "If partially covered, answer what is present and state what is missing.\n" +
+                "If nothing is relevant, reply: \"The note does not contain information to answer this question.\"$langInstruction"
+        } else {
+            "You are a helpful assistant that answers questions about a note's content.\n\n" +
+                "Rules:\n" +
+                "• Base your answer ONLY on the information provided in the note\n" +
+                "• Output a single direct, concise answer\n" +
+                "• Do NOT repeat the question, generate multiple answer versions, or simulate conversation turns\n" +
+                "• If the note only partially covers the question, answer what is present and say what is missing\n" +
+                "• Only when the note contains nothing relevant, state clearly: \"The note does not contain information to answer this question.\"$langInstruction"
+        }
 
-        val relevantContent = selectRelevantContext(noteContent, question)
+        val relevantContent = selectRelevantContext(noteContent, question, maxChars = budgetConfig.maxNoteChars)
         val historyContext = if (conversationHistory.isNotEmpty()) {
             val recent = conversationHistory.takeLast(2)
             val histStr = recent.joinToString("\n") { (role, text) ->
-                "${if (role == "user") "User" else "Assistant"}: $text"
+                "${if (role == "user") "User" else "Assistant"}: ${PromptBudget.truncateAtSentenceBoundary(text, budgetConfig.maxHistoryChars)}"
             }
             "Prior conversation:\n$histStr\n\n"
         } else ""
 
-        val rawUserPrompt = PromptBudget.buildNoteUserPrompt(relevantContent, question, systemPrompt)
+        val rawUserPrompt = PromptBudget.buildNoteUserPrompt(
+            noteContent = relevantContent,
+            question = question,
+            systemPrompt = systemPrompt,
+            maxNoteChars = budgetConfig.maxNoteChars,
+            config = budgetConfig
+        )
         val userPrompt = if (historyContext.isNotEmpty()) {
             historyContext + rawUserPrompt
         } else {
             rawUserPrompt
         }
 
-        val result = generateResponse(systemPrompt, userPrompt, maxTokens = 1500)
+        val result = generateResponse(systemPrompt, userPrompt, maxTokens = budgetConfig.generationReserve.coerceAtLeast(1024))
         return result ?: "Unable to generate answer. Please ensure a model is downloaded."
     }
 
@@ -231,52 +245,57 @@ class NoteIntelligenceService @Inject constructor(
             emit(fallback)
             return@flow
         }
-        val langInstruction = if (language != "en") "\nEnsure your answer is written in $language language." else ""
+        val model = getActiveModel() ?: return@flow
+        val budgetConfig = PromptBudget.forModel(model)
+        val langInstruction = if (language != "en") "\nWrite your answer in $language." else ""
 
-        val systemPrompt = "You are a helpful assistant that answers questions about a note's content.\n\n" +
-            "Rules:\n" +
-            "• Base your answer ONLY on the information provided in the note\n" +
-            "• Output a single direct, concise answer\n" +
-            "• Do NOT include thinking tags (think...), internal chain of thought, reasoning steps, or internal monologue\n" +
-            "• Do NOT repeat the question, generate multiple answer versions, or simulate conversation turns\n" +
-            "• If the note only partially covers the question, answer what is present and say what is missing\n" +
-            "• Only when the note contains nothing relevant, state clearly: \"The note does not contain information to answer this question.\"$langInstruction"
+        val systemPrompt = if (model.ragPromptProfile == RagPromptProfile.COMPACT_SUB_1B) {
+            "You are NoteFlow, an offline grounded note assistant.\n" +
+                "Answer directly and concisely using ONLY facts stated in the <note> block.\n" +
+                "If partially covered, answer what is present and state what is missing.\n" +
+                "If nothing is relevant, reply: \"The note does not contain information to answer this question.\"$langInstruction"
+        } else {
+            "You are a helpful assistant that answers questions about a note's content.\n\n" +
+                "Rules:\n" +
+                "• Base your answer ONLY on the information provided in the note\n" +
+                "• Output a single direct, concise answer\n" +
+                "• Do NOT repeat the question, generate multiple answer versions, or simulate conversation turns\n" +
+                "• If the note only partially covers the question, answer what is present and say what is missing\n" +
+                "• Only when the note contains nothing relevant, state clearly: \"The note does not contain information to answer this question.\"$langInstruction"
+        }
 
-        val relevantContent = selectRelevantContext(noteContent, question)
+        val relevantContent = selectRelevantContext(noteContent, question, maxChars = budgetConfig.maxNoteChars)
         val historyContext = if (conversationHistory.isNotEmpty()) {
             val recent = conversationHistory.takeLast(2)
             val histStr = recent.joinToString("\n") { (role, text) ->
-                "${if (role == "user") "User" else "Assistant"}: $text"
+                "${if (role == "user") "User" else "Assistant"}: ${PromptBudget.truncateAtSentenceBoundary(text, budgetConfig.maxHistoryChars)}"
             }
             "Prior conversation:\n$histStr\n\n"
         } else ""
 
-        val rawUserPrompt = PromptBudget.buildNoteUserPrompt(relevantContent, question, systemPrompt)
+        val rawUserPrompt = PromptBudget.buildNoteUserPrompt(
+            noteContent = relevantContent,
+            question = question,
+            systemPrompt = systemPrompt,
+            maxNoteChars = budgetConfig.maxNoteChars,
+            config = budgetConfig
+        )
         val userPrompt = if (historyContext.isNotEmpty()) {
             historyContext + rawUserPrompt
         } else {
             rawUserPrompt
         }
 
-        val model = getActiveModel() ?: return@flow
-        // Build from the captured model (not buildPrompt's re-resolution) so
-        // template and pinned weights cannot disagree. The thinking-model
-        // prefill (empty think block) is applied inside buildPrompt.
         val prompt = PromptBuilder.buildPrompt(
             model.promptFormat,
             systemPrompt,
             userPrompt,
             model
         )
-        // Suppress thinking spans live: /no_think is only a hint and the raw
-        // stream would otherwise show the model's reasoning before the answer.
-        // StopStringFilter halts turn-continuation loops without burning
-        // maxTokens; the held-back window is flushed at natural end.
         val filter = ThinkingStreamFilter()
         val stopFilter = StopStringFilter()
-        // Pin the model so a Settings change mid-stream cannot swap weights
-        // under the already-built template.
-        llamaCppService.generateFlow(prompt, 1500, modelId = model.id).collect { token ->
+        val maxTokens = budgetConfig.generationReserve.coerceAtLeast(1024)
+        llamaCppService.generateFlow(prompt, maxTokens, modelId = model.id).collect { token ->
             val visible = filter.feed(token)
             if (visible.isNotEmpty()) {
                 val releasable = stopFilter.feed(visible)
@@ -298,19 +317,19 @@ class NoteIntelligenceService @Inject constructor(
      * Explain selected text in the context of the full note.
      */
     suspend fun explainText(fullNote: String, selectedText: String, language: String): String {
-        val langInstruction = if (language != "en") "\nRespond in $language language." else ""
+        val model = getActiveModel()
+        val budgetConfig = PromptBudget.forModel(model)
+        val langInstruction = if (language != "en") "\nRespond in $language." else ""
 
-        val systemPrompt = "You are a helpful assistant that explains text in context. " +
-            "Explain the meaning, significance, and implications of the selected text " +
-            "given the full note content. Be clear and concise.\n" +
-            "• Do NOT output thinking tags, reasoning processes, or internal monologue.\n" +
-            "• Output ONLY the direct explanation.$langInstruction"
+        val systemPrompt = "You are a helpful assistant that explains selected text in the context of its note. " +
+            "Explain its meaning and significance clearly and concisely. Output ONLY the explanation.$langInstruction"
 
-        val userPrompt = "Full note:\n${truncateText(fullNote)}\n\n" +
+        val contextText = selectRelevantContext(fullNote, selectedText, maxChars = budgetConfig.maxNoteChars)
+        val userPrompt = "Full note:\n$contextText\n\n" +
             "Selected text: \"$selectedText\"\n\n" +
             "Explain this selected text in the context of the full note."
 
-        val result = generateResponse(systemPrompt, userPrompt, maxTokens = 1500)
+        val result = generateResponse(systemPrompt, userPrompt, maxTokens = budgetConfig.generationReserve.coerceAtLeast(1024))
         return result ?: "Unable to generate explanation. Please ensure a model is downloaded."
     }
 
@@ -318,26 +337,36 @@ class NoteIntelligenceService @Inject constructor(
      * Streaming variant of [explainText]. Emits raw tokens as generated.
      */
     fun explainTextStream(fullNote: String, selectedText: String, language: String): Flow<String> = flow {
-        if (!isAnyModelDownloaded()) return@flow
-        val langInstruction = if (language != "en") "\nRespond in $language language." else ""
+        val model = getActiveModel() ?: return@flow
+        val budgetConfig = PromptBudget.forModel(model)
+        val langInstruction = if (language != "en") "\nRespond in $language." else ""
 
-        val systemPrompt = "You are a helpful assistant that explains text in context. " +
-            "Explain the meaning, significance, and implications of the selected text " +
-            "given the full note content. Be clear and concise.\n" +
-            "• Do NOT output thinking tags, reasoning processes, or internal monologue.\n" +
-            "• Output ONLY the direct explanation.$langInstruction"
+        val systemPrompt = "You are a helpful assistant that explains selected text in the context of its note. " +
+            "Explain its meaning and significance clearly and concisely. Output ONLY the explanation.$langInstruction"
 
-        val userPrompt = "Full note:\n${truncateText(fullNote)}\n\n" +
+        val contextText = selectRelevantContext(fullNote, selectedText, maxChars = budgetConfig.maxNoteChars)
+        val userPrompt = "Full note:\n$contextText\n\n" +
             "Selected text: \"$selectedText\"\n\n" +
             "Explain this selected text in the context of the full note."
-        val prompt = buildPrompt(systemPrompt, userPrompt) ?: return@flow
+        val prompt = PromptBuilder.buildPrompt(model.promptFormat, systemPrompt, userPrompt, model)
         val filter = ThinkingStreamFilter()
-        llamaCppService.generateFlow(prompt, 1500).collect { token ->
+        val stopFilter = StopStringFilter()
+        llamaCppService.generateFlow(prompt, budgetConfig.generationReserve.coerceAtLeast(1024), modelId = model.id).collect { token ->
             val visible = filter.feed(token)
-            if (visible.isNotEmpty()) emit(visible)
+            if (visible.isNotEmpty()) {
+                val releasable = stopFilter.feed(visible)
+                if (releasable.isNotEmpty()) emit(releasable)
+                if (stopFilter.stopped) llamaCppService.stopGeneration()
+            }
         }
         val tail = filter.flush()
-        if (tail.isNotEmpty()) emit(tail)
+        if (tail.isNotEmpty() && !stopFilter.stopped) {
+            val releasable = stopFilter.feed(tail) + stopFilter.flush()
+            if (releasable.isNotEmpty()) emit(releasable)
+        } else if (!stopFilter.stopped) {
+            val flushed = stopFilter.flush()
+            if (flushed.isNotEmpty()) emit(flushed)
+        }
     }
 
     /**

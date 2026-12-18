@@ -9,6 +9,9 @@ interface EntityDao {
     @Query("SELECT * FROM entities ORDER BY canonicalName ASC")
     fun getAllEntities(): Flow<List<EntityEntity>>
 
+    @Query("SELECT * FROM entities ORDER BY canonicalName ASC")
+    suspend fun getAllEntitiesSync(): List<EntityEntity>
+
     @Query("SELECT * FROM entities WHERE entityType = :type ORDER BY canonicalName ASC")
     fun getEntitiesByType(type: String): Flow<List<EntityEntity>>
 

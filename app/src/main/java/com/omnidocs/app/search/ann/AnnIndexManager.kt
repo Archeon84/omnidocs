@@ -248,13 +248,14 @@ class AnnIndexManager(
         activeModel = modelName
         activeDimensions = dimensions
 
-        // Try loading/viewing on-disk index
+        // Try loading on-disk index into mutable RAM so incremental adds and
+        // syncCorpus work (USearch view() maps the index read-only/immutable).
         val indexPath = getIndexPath(modelName)
         if (indexPath != null) {
             val graphFile = File("$indexPath.usearch")
             val vecFile = File("$indexPath.usearch.vec")
             if (graphFile.exists() && vecFile.exists()) {
-                val loaded = index.view(indexPath) || index.load(indexPath)
+                val loaded = index.load(indexPath)
                 if (loaded) {
                     Log.i(TAG, "Successfully loaded ANN index from disk ($indexPath), size=${index.size()}")
                 }
@@ -332,16 +333,21 @@ class AnnIndexManager(
      */
     fun syncCorpus(embeddings: List<EmbeddingEntity>, getVector: (EmbeddingEntity) -> FloatArray?) {
         if (embeddings.isEmpty()) return
+        var modified = false
         for (entity in embeddings) {
             val vec = getVector(entity) ?: continue
             val index = ensureInitialized(entity.modelName, vec.size)
             val key = computeKey(entity.id)
             registerMetadata(entity)
             if (!index.contains(key)) {
-                index.add(key, vec)
+                if (index.add(key, vec)) {
+                    modified = true
+                }
             }
         }
-        persist()
+        if (modified) {
+            persist()
+        }
     }
 
     /**
@@ -363,6 +369,9 @@ class AnnIndexManager(
         val dir = File(ctx.filesDir, "ann_indices")
         return File(dir, "notes_$safeModel").absolutePath
     }
+
+    fun hasMetadata(embeddingId: String): Boolean =
+        keyToMetadata.containsKey(computeKey(embeddingId))
 
     fun size(): Int = currentIndex?.size() ?: 0
 

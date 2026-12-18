@@ -45,8 +45,14 @@ class LongDocumentSynthesizer(
         /** Threshold in estimated words where Map-Reduce triggers. */
         const val LONG_DOC_WORD_THRESHOLD = 1500
 
+        /** Earlier Map-Reduce threshold for compact sub-1B models (keeps prefill fast & focused). */
+        const val COMPACT_DOC_WORD_THRESHOLD = 900
+
         /** Token budget per map-batch to ensure fast mobile prefill (<2s). */
         const val MAP_BATCH_TOKEN_BUDGET = 1200
+
+        /** Smaller map-batch budget for sub-1B models to avoid context dilution. */
+        const val COMPACT_MAP_BATCH_TOKEN_BUDGET = 800
     }
 
     /**
@@ -61,13 +67,16 @@ class LongDocumentSynthesizer(
 
         val wordCount = content.split(Regex("\\s+")).count { it.isNotBlank() }
         val model = resolveActiveModel(modelPreferences, modelDownloadManager)
+        val isCompact = model?.ragPromptProfile == RagPromptProfile.COMPACT_SUB_1B
+        val wordThreshold = if (isCompact) COMPACT_DOC_WORD_THRESHOLD else LONG_DOC_WORD_THRESHOLD
+        val mapBudget = if (isCompact) COMPACT_MAP_BATCH_TOKEN_BUDGET else MAP_BATCH_TOKEN_BUDGET
 
-        // Fast path for short notes (<1500 words)
-        if (wordCount < LONG_DOC_WORD_THRESHOLD) {
+        // Fast path for short notes
+        if (wordCount < wordThreshold) {
             val userPrompt = "Document Title: $title\n\nContent:\n$content\n\nTask: Provide a concise, well-structured summary with key takeaways."
             val fullPrompt = PromptBuilder.buildPrompt(
                 format = model?.promptFormat ?: PromptFormat.GEMMA,
-                systemPrompt = "You are an expert document summarizer. Output a clear executive summary with bullet points.",
+                systemPrompt = "You are an expert document summarizer. Output a clear, factual executive summary with bullet points and **bold** key terms.",
                 userPrompt = userPrompt,
                 model = model
             )
@@ -82,13 +91,13 @@ class LongDocumentSynthesizer(
         val segments = noteBlockAdapter.chunkText(noteId = "doc", noteTitle = title, text = content)
         if (segments.isEmpty()) return@withContext null
 
-        // 1. Group segments into batches of ~1200 tokens
+        // 1. Group segments into batches sized for the active model
         val batches = mutableListOf<List<SourceSegment>>()
         var currentBatch = mutableListOf<SourceSegment>()
         var currentTokens = 0
 
         for (segment in segments) {
-            if (currentTokens + segment.tokenEstimate > MAP_BATCH_TOKEN_BUDGET && currentBatch.isNotEmpty()) {
+            if (currentTokens + segment.tokenEstimate > mapBudget && currentBatch.isNotEmpty()) {
                 batches.add(currentBatch.toList())
                 currentBatch.clear()
                 currentTokens = 0
@@ -172,12 +181,18 @@ Structure:
         val segments = noteBlockAdapter.chunkText(noteId = "doc", noteTitle = title, text = content)
         if (segments.isEmpty()) return@withContext null
 
+        val mapBudget = if (model?.ragPromptProfile == RagPromptProfile.COMPACT_SUB_1B) {
+            COMPACT_MAP_BATCH_TOKEN_BUDGET
+        } else {
+            MAP_BATCH_TOKEN_BUDGET
+        }
+
         val batches = mutableListOf<List<SourceSegment>>()
         var currentBatch = mutableListOf<SourceSegment>()
         var currentTokens = 0
 
         for (segment in segments) {
-            if (currentTokens + segment.tokenEstimate > MAP_BATCH_TOKEN_BUDGET && currentBatch.isNotEmpty()) {
+            if (currentTokens + segment.tokenEstimate > mapBudget && currentBatch.isNotEmpty()) {
                 batches.add(currentBatch.toList())
                 currentBatch.clear()
                 currentTokens = 0
