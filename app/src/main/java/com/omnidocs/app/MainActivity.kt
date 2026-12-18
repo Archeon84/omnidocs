@@ -33,6 +33,15 @@ data class ShareIntentPayload(
     val mimeType: String? = null
 )
 
+/**
+ * Process-scoped ViewModel retaining App Lock unlock status and background timestamp
+ * across configuration changes (e.g., screen rotation), while clearing on process death.
+ */
+class LockSessionViewModel : androidx.lifecycle.ViewModel() {
+    val isUnlocked = mutableStateOf(false)
+    var lastBackgroundTimestamp: Long = 0L
+}
+
 @AndroidEntryPoint
 class MainActivity : FragmentActivity() {
 
@@ -48,9 +57,14 @@ class MainActivity : FragmentActivity() {
     @Inject
     lateinit var ragAnswerCache: com.omnidocs.app.agent.RagAnswerCache
 
-    private var isUnlocked = mutableStateOf(false)
+    private val lockSessionViewModel: LockSessionViewModel by lazy {
+        androidx.lifecycle.ViewModelProvider(this)[LockSessionViewModel::class.java]
+    }
+    private val isUnlocked get() = lockSessionViewModel.isUnlocked
     private var authErrorMessage = mutableStateOf<String?>(null)
-    private var lastBackgroundTimestamp = 0L
+    private var lastBackgroundTimestamp: Long
+        get() = lockSessionViewModel.lastBackgroundTimestamp
+        set(value) { lockSessionViewModel.lastBackgroundTimestamp = value }
     private val lockGracePeriodMs = 15_000L
 
     private var pendingQuickAction = mutableStateOf<String?>(null)

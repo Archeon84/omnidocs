@@ -215,6 +215,8 @@ class AnnIndexManager(
     private var activeDimensions: Int = 0
 
     private val keyToMetadata = ConcurrentHashMap<Long, PassageMetadata>()
+    private val keyToStamp = ConcurrentHashMap<Long, String>()
+    private val dirtyFlag = java.util.concurrent.atomic.AtomicBoolean(false)
 
     /**
      * Creates an ANN index matching the requested dimensions, preferring native USearch.
@@ -243,6 +245,8 @@ class AnnIndexManager(
         }
 
         currentIndex?.close()
+        keyToMetadata.clear()
+        keyToStamp.clear()
         val index = createIndex(dimensions)
         currentIndex = index
         activeModel = modelName
@@ -254,9 +258,11 @@ class AnnIndexManager(
         if (indexPath != null) {
             val graphFile = File("$indexPath.usearch")
             val vecFile = File("$indexPath.usearch.vec")
+            val metaFile = File("$indexPath.meta")
             if (graphFile.exists() && vecFile.exists()) {
                 val loaded = index.load(indexPath)
                 if (loaded) {
+                    loadSidecarMetadata(metaFile)
                     Log.i(TAG, "Successfully loaded ANN index from disk ($indexPath), size=${index.size()}")
                 }
             }
@@ -277,6 +283,7 @@ class AnnIndexManager(
             embeddingId = embedding.id
         )
         keyToMetadata[key] = metadata
+        keyToStamp[key] = stampFor(embedding)
         index.add(key, vector)
     }
 
@@ -326,32 +333,86 @@ class AnnIndexManager(
             chunkIndex = embedding.chunkIndex,
             embeddingId = embedding.id
         )
+        keyToStamp[key] = stampFor(embedding)
+    }
+
+    /** Marks the index dirty after note edits or deletions so the next search rebuilds cleanly. */
+    fun markDirty() {
+        dirtyFlag.set(true)
+    }
+
+    private fun stampFor(embedding: EmbeddingEntity): String =
+        "${embedding.chunkHash}:${embedding.createdAt}"
+
+    fun hasCurrentStamp(embedding: EmbeddingEntity): Boolean {
+        val key = computeKey(embedding.id)
+        return keyToMetadata.containsKey(key) && keyToStamp[key] == stampFor(embedding)
+    }
+
+    /**
+     * Returns true when the live index is missing, dirty, has deleted/removed rows,
+     * or contains any row whose `(chunkHash, createdAt)` stamp changed in Room.
+     */
+    fun needsSync(embeddings: List<EmbeddingEntity>): Boolean {
+        if (embeddings.isEmpty()) return size() > 0 || keyToMetadata.isNotEmpty()
+        if (dirtyFlag.get() || size() == 0) return true
+        if (keyToMetadata.size != embeddings.size) return true
+        return embeddings.any { !hasCurrentStamp(it) }
     }
 
     /**
      * Populates index and metadata map from stored DB embeddings.
+     * Automatically rebuilds when existing keys were updated or deleted so stale
+     * HNSW vectors never persist across edits, deletions, or app restarts.
      */
+    @Synchronized
     fun syncCorpus(embeddings: List<EmbeddingEntity>, getVector: (EmbeddingEntity) -> FloatArray?) {
-        if (embeddings.isEmpty()) return
+        if (embeddings.isEmpty()) {
+            clear()
+            return
+        }
+
+        val liveKeys = embeddings.map { computeKey(it.id) }.toSet()
+        val hasDeletedKeys = keyToMetadata.keys.any { it !in liveKeys }
+        val hasUpdatedRows = embeddings.any { entity ->
+            val key = computeKey(entity.id)
+            val existingStamp = keyToStamp[key]
+            existingStamp != null && existingStamp != stampFor(entity)
+        }
+        val needsFullRebuild = dirtyFlag.get() || hasDeletedKeys || hasUpdatedRows
+
+        if (needsFullRebuild) {
+            currentIndex?.clear()
+            keyToMetadata.clear()
+            keyToStamp.clear()
+            dirtyFlag.set(false)
+            getIndexPath(activeModel)?.let { path ->
+                File("$path.usearch").delete()
+                File("$path.usearch.vec").delete()
+                File("$path.meta").delete()
+            }
+        }
+
         var modified = false
         for (entity in embeddings) {
             val vec = getVector(entity) ?: continue
             val index = ensureInitialized(entity.modelName, vec.size)
             val key = computeKey(entity.id)
+            val alreadyCurrent = !needsFullRebuild && index.contains(key) && hasCurrentStamp(entity)
             registerMetadata(entity)
-            if (!index.contains(key)) {
+            if (!alreadyCurrent) {
                 if (index.add(key, vec)) {
                     modified = true
                 }
             }
         }
-        if (modified) {
+        if (modified || needsFullRebuild) {
             persist()
         }
     }
 
     /**
-     * Saves current index to disk.
+     * Saves current index and sidecar metadata to disk.
      */
     fun persist(): Boolean {
         val index = currentIndex ?: return false
@@ -360,7 +421,51 @@ class AnnIndexManager(
         if (dir != null && !dir.exists()) {
             dir.mkdirs()
         }
-        return index.save(indexPath)
+        val saved = index.save(indexPath)
+        if (saved) {
+            saveSidecarMetadata(File("$indexPath.meta"))
+        }
+        return saved
+    }
+
+    private fun saveSidecarMetadata(metaFile: File) {
+        try {
+            metaFile.bufferedWriter().use { writer ->
+                for ((key, meta) in keyToMetadata) {
+                    val stamp = keyToStamp[key] ?: ""
+                    val safeNoteId = meta.noteId.replace('\t', ' ')
+                    val safeEmbId = meta.embeddingId.replace('\t', ' ')
+                    writer.write("$key\t$safeNoteId\t${meta.chunkIndex}\t$safeEmbId\t$stamp\n")
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to persist ANN sidecar metadata", e)
+        }
+    }
+
+    private fun loadSidecarMetadata(metaFile: File) {
+        if (!metaFile.exists()) return
+        try {
+            metaFile.forEachLine { line ->
+                val parts = line.split('\t')
+                if (parts.size >= 5) {
+                    val key = parts[0].toLongOrNull() ?: return@forEachLine
+                    val chunkIndex = parts[2].toIntOrNull() ?: 0
+                    keyToMetadata[key] = PassageMetadata(
+                        noteId = parts[1],
+                        chunkIndex = chunkIndex,
+                        embeddingId = parts[3]
+                    )
+                    if (parts[4].isNotBlank()) {
+                        keyToStamp[key] = parts[4]
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to load ANN sidecar metadata", e)
+            keyToMetadata.clear()
+            keyToStamp.clear()
+        }
     }
 
     private fun getIndexPath(modelName: String): String? {
@@ -378,5 +483,14 @@ class AnnIndexManager(
     fun clear() {
         currentIndex?.clear()
         keyToMetadata.clear()
+        keyToStamp.clear()
+        dirtyFlag.set(false)
+        if (activeModel.isNotBlank()) {
+            getIndexPath(activeModel)?.let { path ->
+                File("$path.usearch").delete()
+                File("$path.usearch.vec").delete()
+                File("$path.meta").delete()
+            }
+        }
     }
 }

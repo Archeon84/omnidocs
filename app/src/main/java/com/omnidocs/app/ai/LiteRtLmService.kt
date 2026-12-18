@@ -95,17 +95,28 @@ internal object LiteRtPromptParser {
     private val LLAMA3_TURN_REGEX = Regex("""<\|start_header_id\|>(system|user|assistant)<\|end_header_id\|>(?:\r?\n\r?\n|\r?\n|$)""")
     private val PHI4_TURN_REGEX = Regex("""<\|(system|user|assistant)\|>(?:\r?\n|$)""")
 
-    fun parse(rawPrompt: String): ParsedLiteRtPrompt {
+    fun parse(rawPrompt: String, expectedFormat: PromptFormat? = null): ParsedLiteRtPrompt {
         val trimmed = rawPrompt.trim()
         if (trimmed.isEmpty()) {
             return ParsedLiteRtPrompt(null, emptyList(), "", false)
         }
 
+        if (expectedFormat != null) {
+            return when (expectedFormat) {
+                PromptFormat.CHATML -> parseChatMl(trimmed)
+                PromptFormat.GEMMA -> parseGemma(trimmed)
+                PromptFormat.LLAMA3 -> parseRoleDelimited(trimmed, LLAMA3_TURN_REGEX, "<|eot_id|>")
+                PromptFormat.PHI4 -> parseRoleDelimited(trimmed, PHI4_TURN_REGEX, "<|end|>")
+            }
+        }
+
+        // Only auto-detect from leading turn markers so untrusted delimiter strings inside
+        // user/document payloads can never hijack prompt format parsing.
         return when {
-            trimmed.contains("<|im_start|>") -> parseChatMl(trimmed)
-            trimmed.contains("<start_of_turn>") -> parseGemma(trimmed)
-            trimmed.contains("<|start_header_id|>") -> parseRoleDelimited(trimmed, LLAMA3_TURN_REGEX, "<|eot_id|>")
-            trimmed.contains("<|system|>") || trimmed.contains("<|user|>") -> parseRoleDelimited(trimmed, PHI4_TURN_REGEX, "<|end|>")
+            trimmed.startsWith("<|im_start|>") -> parseChatMl(trimmed)
+            trimmed.startsWith("<start_of_turn>") -> parseGemma(trimmed)
+            trimmed.startsWith("<|start_header_id|>") -> parseRoleDelimited(trimmed, LLAMA3_TURN_REGEX, "<|eot_id|>")
+            trimmed.startsWith("<|system|>") || trimmed.startsWith("<|user|>") -> parseRoleDelimited(trimmed, PHI4_TURN_REGEX, "<|end|>")
             else -> ParsedLiteRtPrompt(null, emptyList(), trimmed, false)
         }
     }
@@ -279,6 +290,8 @@ class LiteRtLmService @Inject constructor(
     fun isNativeLibLoaded(): Boolean = true
 
     fun isReady(): Boolean = modelLoaded && engine?.isInitialized() == true
+
+    fun isModelLoaded(modelId: String): Boolean = isReady() && loadedModelId == modelId
 
     fun wasLastStreamCapped(): Boolean = lastStreamThermalCapped
 
@@ -539,6 +552,14 @@ class LiteRtLmService @Inject constructor(
         }
     }
 
+    suspend fun isVisionSupportedForActiveModel(): Boolean {
+        loadedModelMetadata?.let { return it.supportsVision }
+        val active = loadedModelInfo ?: resolveActiveModel(modelPreferences, modelDownloadManager) ?: return false
+        val path = modelDownloadManager.getModelPath(active)
+        if (!File(path).exists()) return false
+        return inspectModelMetadata(path)?.supportsVision == true
+    }
+
     suspend fun generate(
         prompt: String,
         maxTokens: Int = 128,
@@ -596,12 +617,74 @@ class LiteRtLmService @Inject constructor(
         }
     }
 
+    suspend fun generateWithImage(
+        prompt: String,
+        imageBytes: ByteArray,
+        maxTokens: Int = 256,
+        applyThermalBudget: Boolean = true,
+        modelId: String? = null
+    ): String? {
+        if (imageBytes.isEmpty()) return null
+        val effectiveMaxTokens = if (applyThermalBudget) {
+            thermalBudgetManager?.getBudgetedMaxTokens(maxTokens) ?: maxTokens
+        } else {
+            maxTokens
+        }
+        if (effectiveMaxTokens <= 0) {
+            Log.w(TAG, "Thermal budget is 0, skipping multimodal generation")
+            return null
+        }
+        return withContext(Dispatchers.IO) {
+            inferenceMutex.withLock {
+                withTimeoutOrNull(GENERATE_TIMEOUT_MS) {
+                    val sb = StringBuilder()
+                    try {
+                        prepareAndRunConversation(
+                            prompt = prompt,
+                            maxOutputToken = effectiveMaxTokens,
+                            modelId = modelId,
+                            temperature = null,
+                            topP = null,
+                            throwOnLoadFailure = false,
+                            imageBytes = imageBytes,
+                            onText = { text -> sb.append(text) }
+                        )
+                        sb.toString().ifBlank { null }
+                    } catch (e: CancellationException) {
+                        null
+                    } catch (e: Throwable) {
+                        Log.e(TAG, "Multimodal generation error in LiteRT-LM", e)
+                        null
+                    }
+                }
+            }
+        }
+    }
+
     fun generateFlow(
         prompt: String,
         maxTokens: Int = 2048,
         modelId: String? = null,
         temperature: Float? = null,
         topP: Float? = null
+    ): Flow<String> = generateFlowInternal(prompt, maxTokens, modelId, temperature, topP, imageBytes = null)
+
+    fun generateFlowWithImage(
+        prompt: String,
+        imageBytes: ByteArray,
+        maxTokens: Int = 2048,
+        modelId: String? = null,
+        temperature: Float? = null,
+        topP: Float? = null
+    ): Flow<String> = generateFlowInternal(prompt, maxTokens, modelId, temperature, topP, imageBytes = imageBytes)
+
+    private fun generateFlowInternal(
+        prompt: String,
+        maxTokens: Int = 2048,
+        modelId: String? = null,
+        temperature: Float? = null,
+        topP: Float? = null,
+        imageBytes: ByteArray? = null
     ): Flow<String> = callbackFlow<String> {
         lastStreamThermalCapped = false
         lastPromptTruncated = false
@@ -622,6 +705,7 @@ class LiteRtLmService @Inject constructor(
                         temperature = temperature,
                         topP = topP,
                         throwOnLoadFailure = true,
+                        imageBytes = imageBytes,
                         onText = { text -> trySend(text) }
                     )
                     lastStopReasonCode = StopReason.EOS
@@ -668,6 +752,7 @@ class LiteRtLmService @Inject constructor(
         temperature: Float?,
         topP: Float?,
         throwOnLoadFailure: Boolean,
+        imageBytes: ByteArray? = null,
         onText: (String) -> Unit
     ): Boolean {
         if (modelId != null && modelLoaded && loadedModelId != modelId) {
@@ -690,7 +775,7 @@ class LiteRtLmService @Inject constructor(
         }
 
         val activeModel = loadedModelInfo ?: resolveActiveModel(modelPreferences, modelDownloadManager)
-        val parsed = LiteRtPromptParser.parse(prompt)
+        val parsed = LiteRtPromptParser.parse(prompt, expectedFormat = activeModel?.promptFormat)
         val disableThinking = parsed.disableThinking || (activeModel?.isThinkingModel == true)
         val conversation = createConfiguredConversation(
             currentEngine = currentEngine,
@@ -714,6 +799,11 @@ class LiteRtLmService @Inject constructor(
         var enteredRun = false
         try {
             enteredRun = true
+            val effectiveImageBytes = if (imageBytes != null && imageBytes.isNotEmpty() && loadedModelMetadata?.supportsVision == true) {
+                imageBytes
+            } else {
+                null
+            }
             runConversation(
                 conversation = conversation,
                 userMessage = parsed.userMessage,
@@ -721,6 +811,7 @@ class LiteRtLmService @Inject constructor(
                 repPenalty = repPenalty,
                 maxOutputToken = maxOutputToken,
                 thinkingCfg = thinkingCfg,
+                imageBytes = effectiveImageBytes,
                 onText = onText
             )
             return true
@@ -760,6 +851,7 @@ class LiteRtLmService @Inject constructor(
         repPenalty: RepetitionPenaltyConfig?,
         maxOutputToken: Int,
         thinkingCfg: ThinkingConfig?,
+        imageBytes: ByteArray? = null,
         onText: (String) -> Unit
     ) {
         val callbackDone = CompletableDeferred<Unit>()
@@ -788,14 +880,26 @@ class LiteRtLmService @Inject constructor(
             activeConversation = conversation
         }
         try {
-            conversation.sendMessageAsync(
-                text = userMessage,
-                callback = callback,
-                extraContext = extraCtx,
-                repetitionPenaltyConfig = repPenalty,
-                maxOutputToken = maxOutputToken,
-                thinkingConfig = thinkingCfg
-            )
+            if (imageBytes != null && imageBytes.isNotEmpty()) {
+                val contents = Contents.of(Content.ImageBytes(imageBytes), Content.Text(userMessage))
+                conversation.sendMessageAsync(
+                    contents = contents,
+                    callback = callback,
+                    extraContext = extraCtx,
+                    repetitionPenaltyConfig = repPenalty,
+                    maxOutputToken = maxOutputToken,
+                    thinkingConfig = thinkingCfg
+                )
+            } else {
+                conversation.sendMessageAsync(
+                    text = userMessage,
+                    callback = callback,
+                    extraContext = extraCtx,
+                    repetitionPenaltyConfig = repPenalty,
+                    maxOutputToken = maxOutputToken,
+                    thinkingConfig = thinkingCfg
+                )
+            }
             callbackDone.await()
             streamError.get()?.let { throw it }
         } catch (e: CancellationException) {

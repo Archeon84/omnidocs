@@ -42,7 +42,7 @@ class XlsxDocumentConverter : DocumentConverter {
 
                         if (workbook.numberOfSheets > 1) {
                             htmlBuilder.appendLine("<h2>${escapeHtml(sheetName)}</h2>")
-                            plainBuilder.appendLine("=== $sheetName ===")
+                            plainBuilder.appendLine("## $sheetName")
                         }
 
                         htmlBuilder.appendLine("<table>")
@@ -67,7 +67,11 @@ class XlsxDocumentConverter : DocumentConverter {
                             }
 
                             htmlBuilder.appendLine("</tr>")
-                            plainBuilder.appendLine(cells.joinToString(" | "))
+                            val escapedCells = cells.map { it.replace("|", "\\|").replace("\n", " ") }
+                            plainBuilder.appendLine("| ${escapedCells.joinToString(" | ")} |")
+                            if (rowCount == 0 && escapedCells.isNotEmpty()) {
+                                plainBuilder.appendLine("| ${List(escapedCells.size) { "---" }.joinToString(" | ")} |")
+                            }
                             rowCount++
                         }
 

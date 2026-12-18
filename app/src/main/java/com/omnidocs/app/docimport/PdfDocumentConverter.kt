@@ -1,16 +1,25 @@
 package com.omnidocs.app.docimport
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.pdf.PdfRenderer
 import android.net.Uri
+import android.os.ParcelFileDescriptor
+import com.omnidocs.app.ocr.OcrEngine
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.text.PDFTextStripper
+import java.io.File
+import java.io.FileOutputStream
 
 /**
- * Converts PDF files to HTML using Apache PDFBox.
- * Extracts text content and wraps in paragraphs.
+ * Converts PDF files to HTML and Markdown-structured plain text using Apache PDFBox,
+ * with automatic Android [PdfRenderer] + [OcrEngine] fallback for scanned/image-only PDFs.
  */
-class PdfDocumentConverter : DocumentConverter {
+class PdfDocumentConverter(
+    private val ocrEngine: OcrEngine? = null
+) : DocumentConverter {
 
     override val supportedMimeTypes = listOf(
         "application/pdf"
@@ -32,11 +41,13 @@ class PdfDocumentConverter : DocumentConverter {
             val inputStream = context.contentResolver.openInputStream(uri)
                 ?: return ConversionOutcome.Failure("Couldn't open \"$fileName\"")
 
-            val text = ImportStreamLimits.openBoundedStream(
+            val pdfBytes = ImportStreamLimits.openBoundedStream(
                 inputStream = inputStream,
                 maxBytes = ImportStreamLimits.MAX_BINARY_IMPORT_BYTES,
                 fileName = fileName
-            ).use { stream ->
+            ).use { it.readBytes() }
+
+            var text = pdfBytes.inputStream().use { stream ->
                 PDDocument.load(stream).use { document ->
                     if (document.numberOfPages > ImportStreamLimits.MAX_PDF_PAGES) {
                         throw ImportStreamLimits.ImportLimitExceededException(
@@ -48,6 +59,15 @@ class PdfDocumentConverter : DocumentConverter {
                         endPage = ImportStreamLimits.MAX_PDF_PAGES
                     }
                     stripper.getText(document).take(ImportStreamLimits.MAX_TEXT_IMPORT_CHARS)
+                }
+            }
+
+            // Scanned PDF fallback: if embedded text is missing/minimal, render pages
+            // through PdfRenderer and run on-device ML Kit OCR.
+            if (text.trim().length < MIN_TEXT_THRESHOLD_FOR_OCR && ocrEngine != null) {
+                val ocrText = extractTextViaPdfRendererOcr(context, pdfBytes)
+                if (!ocrText.isNullOrBlank()) {
+                    text = ocrText.take(ImportStreamLimits.MAX_TEXT_IMPORT_CHARS)
                 }
             }
 
@@ -166,7 +186,49 @@ class PdfDocumentConverter : DocumentConverter {
         return if (rawCells.size >= 2) rawCells else null
     }
 
+    private suspend fun extractTextViaPdfRendererOcr(context: Context, pdfBytes: ByteArray): String? {
+        val engine = ocrEngine ?: return null
+        val tempPdf = File.createTempFile("ocr_scan_", ".pdf", context.cacheDir)
+        return try {
+            FileOutputStream(tempPdf).use { it.write(pdfBytes) }
+            val pfd = ParcelFileDescriptor.open(tempPdf, ParcelFileDescriptor.MODE_READ_ONLY)
+            pfd.use { descriptor ->
+                PdfRenderer(descriptor).use { renderer ->
+                    val pageCount = renderer.pageCount.coerceAtMost(MAX_OCR_PDF_PAGES)
+                    val sb = StringBuilder()
+                    for (pageIdx in 0 until pageCount) {
+                        renderer.openPage(pageIdx).use { page ->
+                            val scale = 2.0f
+                            val width = (page.width * scale).toInt().coerceIn(1, MAX_RENDER_PX)
+                            val height = (page.height * scale).toInt().coerceIn(1, MAX_RENDER_PX)
+                            val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                            try {
+                                bitmap.eraseColor(Color.WHITE)
+                                page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                                val ocr = engine.recognizeBitmap(bitmap, 0, "en")
+                                if (ocr != null && ocr.text.isNotBlank()) {
+                                    sb.append("## Page ").append(pageIdx + 1).append('\n')
+                                    sb.append(ocr.text.trim()).append("\n\n")
+                                }
+                            } finally {
+                                if (!bitmap.isRecycled) bitmap.recycle()
+                            }
+                        }
+                    }
+                    sb.toString().trim().ifBlank { null }
+                }
+            }
+        } catch (_: Exception) {
+            null
+        } finally {
+            tempPdf.delete()
+        }
+    }
+
     companion object {
+        private const val MIN_TEXT_THRESHOLD_FOR_OCR = 15
+        private const val MAX_OCR_PDF_PAGES = 10
+        private const val MAX_RENDER_PX = 2048
         private val NUMBERED_HEADING_REGEX = Regex("""^(\d+(?:\.\d+){0,2})[.)]?\s+[A-Z].+$""")
         private val MULTI_SPACE_COL_REGEX = Regex("""\s{3,}""")
     }

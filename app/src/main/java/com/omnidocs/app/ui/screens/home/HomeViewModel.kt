@@ -228,17 +228,22 @@ class HomeViewModel @Inject constructor(
         onNoteCreated: (String) -> Unit
     ) {
         if (payload.sharedUris.isNotEmpty()) {
-            val safeUri = payload.sharedUris.firstOrNull {
+            val safeUris = payload.sharedUris.filter {
                 com.omnidocs.app.security.IncomingUriValidator.isSafeIncomingShareUri(context, it)
             }
-            if (safeUri == null) {
+            if (safeUris.isEmpty()) {
                 _snackbarEvent.tryEmit("Blocked unsafe shared file URI")
                 return
             }
-            val resolvedMime = context.contentResolver.getType(safeUri)
-                ?: payload.mimeType
-                ?: "application/octet-stream"
-            importFile(safeUri, resolvedMime)
+            if (safeUris.size == 1) {
+                val uri = safeUris.first()
+                val resolvedMime = context.contentResolver.getType(uri)
+                    ?: payload.mimeType
+                    ?: "application/octet-stream"
+                importFile(uri, resolvedMime)
+            } else {
+                importMultipleFiles(safeUris, payload.mimeType)
+            }
             return
         }
 
@@ -336,6 +341,43 @@ class HomeViewModel @Inject constructor(
                     }
                 } else {
                     _snackbarEvent.tryEmit(result.errorMessage ?: "Could not import this file format")
+                }
+            } catch (e: CancellationException) {
+                _snackbarEvent.tryEmit("Import cancelled")
+            } catch (e: Exception) {
+                _snackbarEvent.tryEmit("Import failed: ${e.message}")
+            } finally {
+                _importingFileName.value = null
+                _isProcessingImport.value = false
+            }
+        }
+    }
+
+    private fun importMultipleFiles(uris: List<Uri>, fallbackMimeType: String?) {
+        importJob?.cancel()
+        importJob = viewModelScope.launch {
+            _isProcessingImport.value = true
+            var importedCount = 0
+            try {
+                for (uri in uris) {
+                    val fileName = getFileName(uri)
+                    _importingFileName.value = fileName
+                    val resolvedMime = context.contentResolver.getType(uri)
+                        ?: fallbackMimeType
+                        ?: "application/octet-stream"
+                    val result = importPipelineCoordinator.runImportPipeline(
+                        uri = uri.toString(),
+                        mimeType = resolvedMime,
+                        fileName = fileName
+                    )
+                    if (result.isSuccess && result.noteId != null) {
+                        importedCount++
+                    }
+                }
+                if (importedCount > 0) {
+                    _snackbarEvent.tryEmit("Imported $importedCount shared file(s)")
+                } else {
+                    _snackbarEvent.tryEmit("Could not import shared files")
                 }
             } catch (e: CancellationException) {
                 _snackbarEvent.tryEmit("Import cancelled")

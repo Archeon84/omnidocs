@@ -10,6 +10,7 @@ import com.omnidocs.app.data.repository.NotesRepository
 import com.omnidocs.app.graph.GraphEngine
 import com.omnidocs.app.graph.GraphExportFormat
 import com.omnidocs.app.graph.GraphExportService
+import com.omnidocs.app.util.HtmlSanitizer
 import kotlinx.coroutines.flow.first
 import org.json.JSONArray
 import org.json.JSONObject
@@ -212,12 +213,15 @@ class AgentToolRegistry @Inject constructor(
                     ?: return ToolExecutionResult.Failure("Note not found: $noteId")
 
                 val newTitle = obj.optString("title", note.title)
-                val newContent = obj.optString("content", note.content)
+                val rawContent = obj.optString("content", note.content)
+                val sanitizedContent = HtmlSanitizer.sanitize(rawContent)
+                val updatedPlainText = HtmlSanitizer.toPlainText(sanitizedContent)
 
                 notesRepository.updateNote(
                     note.copy(
                         title = newTitle,
-                        content = newContent,
+                        content = sanitizedContent,
+                        plainText = updatedPlainText,
                         updatedAt = System.currentTimeMillis()
                     )
                 )
@@ -277,13 +281,20 @@ class AgentToolRegistry @Inject constructor(
 
             override suspend fun execute(inputJson: String, context: AgentContext): ToolExecutionResult {
                 val obj = try { JSONObject(inputJson) } catch (e: Exception) { return ToolExecutionResult.Failure("Invalid JSON") }
-                val noteId = obj.optString("noteId")
+                val noteId = obj.optString("noteId").trim()
+                if (noteId.isEmpty()) return ToolExecutionResult.Failure("noteId required")
                 val reason = obj.optString("reason", "Requested by agent")
-                return ToolExecutionResult.ApprovalRequired(
-                    toolName = "request_delete_confirmation",
-                    confirmationMessage = "Are you sure you want to delete note $noteId? ($reason)",
-                    payloadJson = inputJson
-                )
+                if (!context.hasUserApproval) {
+                    return ToolExecutionResult.ApprovalRequired(
+                        toolName = "request_delete_confirmation",
+                        confirmationMessage = "Are you sure you want to delete note $noteId? ($reason)",
+                        payloadJson = inputJson
+                    )
+                }
+                val note = notesRepository.getNoteById(noteId)
+                    ?: return ToolExecutionResult.Failure("Note not found: $noteId")
+                notesRepository.deleteNote(note)
+                return ToolExecutionResult.Success(JSONObject().put("deleted", true).put("noteId", noteId).toString())
             }
         })
 

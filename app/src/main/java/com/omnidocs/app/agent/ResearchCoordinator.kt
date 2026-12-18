@@ -52,6 +52,7 @@ class ResearchCoordinator(
     private val verificationAgent: VerificationAgent,
     private val queryRewriter: QueryRewriter?,
     private val documentGrader: DocumentGrader?,
+    private val contextualCompressor: ContextualCompressor?,
     private val ragAnswerCache: RagAnswerCache?,
     private val selfImprovementEngine: RagSelfImprovementEngine?,
     private val noteDao: NoteDao?,
@@ -69,6 +70,7 @@ class ResearchCoordinator(
         verificationAgent: VerificationAgent,
         queryRewriter: QueryRewriter,
         documentGrader: DocumentGrader,
+        contextualCompressor: ContextualCompressor,
         ragAnswerCache: RagAnswerCache,
         selfImprovementEngine: RagSelfImprovementEngine,
         noteDao: NoteDao,
@@ -77,7 +79,7 @@ class ResearchCoordinator(
         modelDownloadManager: ModelDownloadManager
     ) : this(
         agentCoordinator, queryClassifierAgent, retrievalAgent, answerAgent, verificationAgent,
-        queryRewriter, documentGrader, ragAnswerCache, selfImprovementEngine,
+        queryRewriter, documentGrader, contextualCompressor, ragAnswerCache, selfImprovementEngine,
         noteDao, embeddingService, modelPreferences, modelDownloadManager, null
     )
 
@@ -90,7 +92,7 @@ class ResearchCoordinator(
         verificationAgent: VerificationAgent
     ) : this(
         agentCoordinator, queryClassifierAgent, retrievalAgent, answerAgent, verificationAgent,
-        null, DocumentGrader(), null, null, null, null, null, null, null
+        null, DocumentGrader(), ContextualCompressor(), null, null, null, null, null, null, null
     )
 
     /**
@@ -117,13 +119,25 @@ class ResearchCoordinator(
             "unknown"
         }
         val corpusWatermark = try {
-            noteDao?.getMaxUpdatedAtSync() ?: 0L
+            val maxUpdated = noteDao?.getMaxUpdatedAtSync() ?: 0L
+            val maxDeleted = noteDao?.getMaxDeletedAtSync() ?: 0L
+            val activeCount = noteDao?.countActiveNotesSync() ?: 0
+            maxUpdated xor (maxDeleted * 31L) xor (activeCount.toLong() shl 40)
         } catch (_: Exception) {
             0L
         }
+        val effectiveSearchQuery = queryRewriter?.rewriteWithHistory(searchQuery, conversationHistory)
+            ?: searchQuery
+        val preliminaryStrategy = try {
+            queryClassifierAgent.classify(effectiveSearchQuery)
+        } catch (_: Exception) {
+            null
+        }
+        // Never serve stale cached answers for aggregate/time-sensitive queries (task counts, overdue checks)
+        val allowAnswerCache = preliminaryStrategy?.isAggregateQuery != true
 
-        // 0. Check Answer Cache for standalone queries
-        if (!bypassCache && conversationHistory.isEmpty() && ragAnswerCache != null) {
+        // 0. Check Answer Cache for standalone non-aggregate queries
+        if (allowAnswerCache && !bypassCache && conversationHistory.isEmpty() && ragAnswerCache != null) {
             val cached = ragAnswerCache.get(question, language, activeLlmId, corpusWatermark)
             if (cached != null) {
                 return@withContext cached.copy(
@@ -143,8 +157,6 @@ class ResearchCoordinator(
             // 1. History-aware query normalization & Query Classification (0% -> 20%)
             val classifyStart = System.currentTimeMillis()
             agentCoordinator.updateProgress(jobId, 15)
-            val effectiveSearchQuery = queryRewriter?.rewriteWithHistory(searchQuery, conversationHistory)
-                ?: searchQuery
 
             val classifyInput = AgentInput(
                 type = "CLASSIFY_QUERY",
@@ -160,6 +172,8 @@ class ResearchCoordinator(
             val topK = (classifySuccess?.payload?.get("topK") as? Number)?.toInt() ?: 10
             val preferTaskNotes = classifySuccess?.payload?.get("preferTaskNotes") as? Boolean ?: false
             val preferEntityNotes = classifySuccess?.payload?.get("preferEntityNotes") as? Boolean ?: false
+            val isGlobalSummary = classifySuccess?.payload?.get("isGlobalSummary") as? Boolean ?: false
+            val isAggregateQuery = classifySuccess?.payload?.get("isAggregateQuery") as? Boolean ?: false
             val dateRangeStartMs = (classifySuccess?.payload?.get("dateRangeStartMs") as? Number)?.toLong()
             val dateRangeEndMs = (classifySuccess?.payload?.get("dateRangeEndMs") as? Number)?.toLong()
 
@@ -212,7 +226,9 @@ class ResearchCoordinator(
                     "useRrf" to passUseRrf.toString(),
                     "topK" to topK.toString(),
                     "preferTaskNotes" to preferTaskNotes.toString(),
-                    "preferEntityNotes" to preferEntityNotes.toString()
+                    "preferEntityNotes" to preferEntityNotes.toString(),
+                    "isGlobalSummary" to isGlobalSummary.toString(),
+                    "isAggregateQuery" to isAggregateQuery.toString()
                 )
                 dateRangeStartMs?.let { payload["dateRangeStartMs"] = it.toString() }
                 dateRangeEndMs?.let { payload["dateRangeEndMs"] = it.toString() }
@@ -248,11 +264,16 @@ class ResearchCoordinator(
                 } else {
                     GradingOutcome(rawCandidatesJson, if (rawInsufficient) 0 else 1, 0, topScore)
                 }
+                val compressedJson = if (!rawInsufficient && graded.keptCount > 0 && contextualCompressor != null) {
+                    contextualCompressor.compressCandidatesJson(queryForPass, graded.filteredCandidatesJson)
+                } else {
+                    graded.filteredCandidatesJson
+                }
                 val gMs = System.currentTimeMillis() - gStart
 
                 return RetrievalPass(
-                    candidatesJson = graded.filteredCandidatesJson,
-                    insufficientEvidence = rawInsufficient || graded.keptCount == 0 || graded.filteredCandidatesJson == "[]",
+                    candidatesJson = compressedJson,
+                    insufficientEvidence = rawInsufficient || graded.keptCount == 0 || compressedJson == "[]",
                     bm25LegCount = bm25Count,
                     semanticLegCount = semanticCount,
                     graphLegCount = graphCount,
@@ -519,8 +540,8 @@ class ResearchCoordinator(
                 rewriteAttempts = rewriteAttempts
             )
 
-            // 6. Populate Answer Cache for standalone verified/clean results
-            if (conversationHistory.isEmpty() && ragAnswerCache != null && avPass.isVerified) {
+            // 6. Populate Answer Cache for standalone verified/clean non-aggregate results
+            if (allowAnswerCache && !isAggregateQuery && conversationHistory.isEmpty() && ragAnswerCache != null && avPass.isVerified) {
                 ragAnswerCache.put(question, language, activeLlmId, corpusWatermark, result)
             }
 

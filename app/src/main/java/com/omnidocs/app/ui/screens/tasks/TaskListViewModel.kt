@@ -13,7 +13,8 @@ import javax.inject.Inject
 
 @HiltViewModel
 class TaskListViewModel @Inject constructor(
-    private val actionItemDao: ActionItemDao
+    private val actionItemDao: ActionItemDao,
+    private val ragAnswerCache: com.omnidocs.app.agent.RagAnswerCache? = null
 ) : ViewModel() {
 
     val activeItems = actionItemDao.getActiveActionItems()
@@ -40,6 +41,7 @@ class TaskListViewModel @Inject constructor(
                 completedAt = now,
                 updatedAt = now
             )
+            ragAnswerCache?.invalidateAll()
         }
     }
 }

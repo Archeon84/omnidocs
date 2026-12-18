@@ -24,6 +24,7 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -104,6 +105,7 @@ class LocalChatViewModel @Inject constructor(
             ?: MutableStateFlow(false)
 
     private var activeJob: Job? = null
+    private var attachmentJob: Job? = null
 
     init {
         refreshActiveModel()
@@ -128,6 +130,7 @@ class LocalChatViewModel @Inject constructor(
     }
 
     fun createNewSession(persona: ChatPersona = BUILTIN_PERSONAS.first()) {
+        cancelAttachmentExtraction()
         if (_isGenerating.value) stopGeneration()
         viewModelScope.launch {
             val model = resolveActiveModel(modelPreferences, modelDownloadManager)
@@ -144,6 +147,7 @@ class LocalChatViewModel @Inject constructor(
 
     fun selectSession(sessionId: String) {
         if (_currentSession.value?.id == sessionId) return
+        cancelAttachmentExtraction()
         if (_isGenerating.value) stopGeneration()
         viewModelScope.launch {
             val session = localChatStorage.sessions.value.find { it.id == sessionId }
@@ -166,6 +170,9 @@ class LocalChatViewModel @Inject constructor(
     }
 
     fun deleteSession(sessionId: String) {
+        if (_currentSession.value?.id == sessionId) {
+            cancelAttachmentExtraction()
+        }
         viewModelScope.launch {
             localChatStorage.deleteSession(sessionId)
             if (_currentSession.value?.id == sessionId) {
@@ -181,6 +188,7 @@ class LocalChatViewModel @Inject constructor(
 
     fun clearCurrentSession() {
         val session = _currentSession.value ?: return
+        cancelAttachmentExtraction()
         if (_isGenerating.value) stopGeneration()
         viewModelScope.launch {
             _messages.value = emptyList()
@@ -250,7 +258,8 @@ class LocalChatViewModel @Inject constructor(
             _isExtractingAttachment.value = true
             _pendingAttachment.value = null
 
-            viewModelScope.launch(Dispatchers.IO) {
+            attachmentJob?.cancel()
+            attachmentJob = viewModelScope.launch(Dispatchers.IO) {
                 try {
                     val savedFile = chatAttachmentProcessor.copyAttachmentToInternalStorage(context, attachment.uri, attachment.name)
                     val extractedText = chatAttachmentProcessor.extractText(
@@ -263,6 +272,11 @@ class LocalChatViewModel @Inject constructor(
 
                     withContext(Dispatchers.Main) {
                         _isExtractingAttachment.value = false
+                        // Abort if user switched, cleared, or deleted the session during extraction
+                        if (_currentSession.value?.id != session.id) {
+                            savedFile.delete()
+                            return@withContext
+                        }
                         val userPrompt = if (trimmed.isNotBlank()) {
                             trimmed
                         } else {
@@ -497,11 +511,11 @@ class LocalChatViewModel @Inject constructor(
                     localChatStorage.saveMessages(session.id, finalList)
                 }
             } catch (e: CancellationException) {
-                // Generation cancelled by user stop
+                // Generation cancelled by user stop: persist partial output inside NonCancellable
                 val totalDuration = System.currentTimeMillis() - startTime
                 val partialContent = responseBuilder.toString().trim()
                 if (partialContent.isNotBlank()) {
-                    withContext(Dispatchers.Main) {
+                    withContext(NonCancellable + Dispatchers.Main) {
                         val assistantMsg = LocalChatMessage(
                             sessionId = session.id,
                             role = "assistant",
@@ -539,7 +553,14 @@ class LocalChatViewModel @Inject constructor(
         }
     }
 
+    private fun cancelAttachmentExtraction() {
+        attachmentJob?.cancel()
+        attachmentJob = null
+        _isExtractingAttachment.value = false
+    }
+
     fun stopGeneration() {
+        cancelAttachmentExtraction()
         val wasActive = activeJob?.isActive == true || _isGenerating.value
         activeJob?.cancel()
         activeJob = null
@@ -559,6 +580,7 @@ class LocalChatViewModel @Inject constructor(
     }
 
     override fun onCleared() {
+        cancelAttachmentExtraction()
         if (activeJob?.isActive == true || _isGenerating.value) {
             stopGeneration()
         }

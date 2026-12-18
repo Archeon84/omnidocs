@@ -2091,9 +2091,11 @@ private fun MarkdownPreview(
 ) {
     val colorScheme = MaterialTheme.colorScheme
     var previewWebView by remember { mutableStateOf<WebView?>(null) }
+    var isPreviewReady by remember { mutableStateOf(false) }
 
     DisposableEffect(Unit) {
         onDispose {
+            isPreviewReady = false
             previewWebView?.destroy()
             previewWebView = null
         }
@@ -2122,6 +2124,7 @@ private fun MarkdownPreview(
 
                     override fun onPageFinished(view: WebView?, url: String?) {
                         super.onPageFinished(view, url)
+                        isPreviewReady = true
                         val themeJson = buildEditorThemeJson(colorScheme)
                         view?.evaluateJavascript("setTheme($themeJson)", null)
                         if (!highlightText.isNullOrBlank()) {
@@ -2141,6 +2144,7 @@ private fun MarkdownPreview(
             }
         },
         update = { wv ->
+            if (!isPreviewReady) return@AndroidView
             val rendered = MarkdownCodec.markdownToHtml(markdown)
             val sanitized = HtmlSanitizer.sanitize(rendered)
             val escapedHtml = org.json.JSONObject.quote(sanitized)

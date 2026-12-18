@@ -83,4 +83,13 @@ interface ActionItemDao {
 
     @Query("SELECT DISTINCT noteId FROM action_items WHERE noteId != '' AND status != 'cancelled'")
     suspend fun getNoteIdsWithActionItemsSync(): List<String>
+
+    @Query(
+        """
+        SELECT * FROM action_items
+        WHERE (noteId = '' OR noteId IN (SELECT id FROM notes WHERE isDeleted = 0))
+        ORDER BY CASE WHEN dueAt IS NULL THEN 1 ELSE 0 END, dueAt ASC
+        """
+    )
+    suspend fun getAllActionItemsSync(): List<ActionItemEntity>
 }

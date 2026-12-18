@@ -23,7 +23,9 @@ data class RetrievalStrategy(
     val dateRangeStartMs: Long? = null,
     val dateRangeEndMs: Long? = null,
     val preferTaskNotes: Boolean = false,
-    val preferEntityNotes: Boolean = false
+    val preferEntityNotes: Boolean = false,
+    val isGlobalSummary: Boolean = false,
+    val isAggregateQuery: Boolean = false
 )
 
 /**
@@ -55,7 +57,9 @@ class QueryClassifierAgent @Inject constructor() : Agent {
             "useRrf" to strategy.useRrf,
             "topK" to strategy.topK,
             "preferTaskNotes" to strategy.preferTaskNotes,
-            "preferEntityNotes" to strategy.preferEntityNotes
+            "preferEntityNotes" to strategy.preferEntityNotes,
+            "isGlobalSummary" to strategy.isGlobalSummary,
+            "isAggregateQuery" to strategy.isAggregateQuery
         )
         strategy.dateRangeStartMs?.let { payload["dateRangeStartMs"] = it }
         strategy.dateRangeEndMs?.let { payload["dateRangeEndMs"] = it }
@@ -66,6 +70,9 @@ class QueryClassifierAgent @Inject constructor() : Agent {
     fun classify(query: String, nowMs: Long = System.currentTimeMillis()): RetrievalStrategy {
         val trimmed = query.trim()
         val lower = trimmed.lowercase()
+
+        val isAggregate = AGGREGATE_QUERY_REGEX.containsMatchIn(lower)
+        val isGlobalSummary = GLOBAL_SUMMARY_REGEX.containsMatchIn(lower)
 
         // 1. Exact Match (quoted strings or code/identifier tokens)
         if ((trimmed.startsWith("\"") && trimmed.endsWith("\"")) || trimmed.contains("`") || trimmed.contains("::")) {
@@ -87,7 +94,8 @@ class QueryClassifierAgent @Inject constructor() : Agent {
                 semanticWeight = 0.3f,
                 useRrf = true,
                 topK = 15,
-                preferTaskNotes = true
+                preferTaskNotes = true,
+                isAggregateQuery = isAggregate
             )
         }
 
@@ -106,32 +114,36 @@ class QueryClassifierAgent @Inject constructor() : Agent {
                 useRrf = true,
                 topK = 12,
                 dateRangeStartMs = startMs,
-                dateRangeEndMs = endMs
+                dateRangeEndMs = endMs,
+                isAggregateQuery = isAggregate
             )
         }
 
         // 4. Entity / Person / Place
         val entityKeywords = listOf("who is", "what is", "where is", "siapa", "apakah", "client", "project")
-        if (entityKeywords.any { lower.startsWith(it) }) {
+        if (entityKeywords.any { lower.startsWith(it) } || isAggregate && lower.contains("entities")) {
             return RetrievalStrategy(
                 queryType = QueryType.ENTITY,
                 bm25Weight = 0.5f,
                 semanticWeight = 0.5f,
                 useRrf = true,
                 topK = 10,
-                preferEntityNotes = true
+                preferEntityNotes = true,
+                isAggregateQuery = isAggregate
             )
         }
 
         // 5. Semantic Question vs Mixed
         val isQuestion = lower.startsWith("how") || lower.startsWith("why") || lower.startsWith("explain") || lower.endsWith("?")
-        return if (isQuestion) {
+        return if (isQuestion || isGlobalSummary) {
             RetrievalStrategy(
                 queryType = QueryType.SEMANTIC,
                 bm25Weight = 0.3f,
                 semanticWeight = 0.7f,
                 useRrf = true,
-                topK = 10
+                topK = if (isGlobalSummary) 12 else 10,
+                isGlobalSummary = isGlobalSummary,
+                isAggregateQuery = isAggregate
             )
         } else {
             RetrievalStrategy(
@@ -139,7 +151,9 @@ class QueryClassifierAgent @Inject constructor() : Agent {
                 bm25Weight = 0.5f,
                 semanticWeight = 0.5f,
                 useRrf = true,
-                topK = 10
+                topK = 10,
+                isGlobalSummary = isGlobalSummary,
+                isAggregateQuery = isAggregate
             )
         }
     }
@@ -173,5 +187,14 @@ class QueryClassifierAgent @Inject constructor() : Agent {
                 }
             }
         }
+    }
+
+    companion object {
+        private val AGGREGATE_QUERY_REGEX = Regex(
+            """(?i)\b(how many|count|total|list all|all my|overdue|pending|completed|latest|most recent|pinned)\b"""
+        )
+        private val GLOBAL_SUMMARY_REGEX = Regex(
+            """(?i)\b(main themes|key themes|topics across|across all my notes|summarize all|overall summary|workspace overview|big picture|all my notes about|what do my notes cover)\b"""
+        )
     }
 }

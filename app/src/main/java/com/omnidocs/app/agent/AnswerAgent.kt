@@ -1,5 +1,6 @@
 package com.omnidocs.app.agent
 
+import android.content.Context
 import android.util.Log
 import com.omnidocs.app.ai.AiOutputProcessor
 import com.omnidocs.app.ai.LlamaCppService
@@ -9,8 +10,10 @@ import com.omnidocs.app.ai.PromptBudget
 import com.omnidocs.app.ai.PromptBuilder
 import com.omnidocs.app.ai.StopStringFilter
 import com.omnidocs.app.ai.ThinkingStreamFilter
+import com.omnidocs.app.ai.VisionImageHelper
 import com.omnidocs.app.ai.resolveActiveModel
 import com.omnidocs.app.search.VectorSearch
+import dagger.hilt.android.qualifiers.ApplicationContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.security.MessageDigest
@@ -172,11 +175,28 @@ data class Citation(
  * to supplied evidence candidates, outputting structured citations.
  */
 @Singleton
-class AnswerAgent @Inject constructor(
+class AnswerAgent(
     private val llamaCppService: LlamaCppService,
     private val modelPreferences: ModelPreferences,
-    private val modelDownloadManager: ModelDownloadManager
+    private val modelDownloadManager: ModelDownloadManager,
+    private val appContext: Context?,
+    @Suppress("UNUSED_PARAMETER") dummy: Unit?
 ) : Agent {
+
+    @Inject
+    constructor(
+        llamaCppService: LlamaCppService,
+        modelPreferences: ModelPreferences,
+        modelDownloadManager: ModelDownloadManager,
+        @ApplicationContext appContext: Context
+    ) : this(llamaCppService, modelPreferences, modelDownloadManager, appContext, null)
+
+    /** Secondary constructor for tests without Android Context. */
+    constructor(
+        llamaCppService: LlamaCppService,
+        modelPreferences: ModelPreferences,
+        modelDownloadManager: ModelDownloadManager
+    ) : this(llamaCppService, modelPreferences, modelDownloadManager, null, null)
 
     override val id: String = "agent_answer"
 
@@ -240,6 +260,7 @@ class AnswerAgent @Inject constructor(
         val sources = mutableListOf<PromptBudget.EvidenceSource>()
         val citations = mutableListOf<Citation>()
         var sourceNumber = 0
+        var topVisualImageUrl: String? = null
 
         for (i in 0 until candidatesArray.length()) {
             // More sources mean a bigger prompt (slower prefill) and small
@@ -261,6 +282,9 @@ class AnswerAgent @Inject constructor(
             val blockId = obj.optString("blockId").takeIf { it.isNotBlank() }
             val startOffset = obj.optIntLenient("startOffset")
             val endOffset = obj.optIntLenient("endOffset")
+            if (topVisualImageUrl == null) {
+                topVisualImageUrl = obj.optString("imageUrl").takeIf { it.isNotBlank() }
+            }
 
             sourceNumber++
             sources.add(PromptBudget.EvidenceSource(displayTitle, text, score, sourceNumber))
@@ -373,6 +397,15 @@ Formatting & Structure:
                 val thinkReopenedEarly: Boolean,
                 val streamFailed: Boolean
             )
+            val visualBytes = if (appContext != null &&
+                !topVisualImageUrl.isNullOrBlank() &&
+                llamaCppService.isVisionSupportedForActiveModel()
+            ) {
+                VisionImageHelper.loadScaledJpegBytes(appContext, topVisualImageUrl)
+            } else {
+                null
+            }
+
             suspend fun runAttempt(reinforced: Boolean): AttemptResult {
                 val attemptPrompt = if (reinforced) buildPromptFor(true) else prompt
                 val attemptMaxTokens = computeRequestedMaxTokens(
@@ -389,11 +422,21 @@ Formatting & Structure:
                         // Pin the model the prompt was built for: a Settings change
                         // between prompt-building and generation must not execute
                         // template-A on weights-B.
-                        llamaCppService.generateFlow(
-                            attemptPrompt,
-                            maxTokens = attemptMaxTokens,
-                            modelId = model.id
-                        ).collect { token ->
+                        val tokenFlow = if (visualBytes != null && !reinforced) {
+                            llamaCppService.generateFlowWithImage(
+                                attemptPrompt,
+                                imageBytes = visualBytes,
+                                maxTokens = attemptMaxTokens,
+                                modelId = model.id
+                            )
+                        } else {
+                            llamaCppService.generateFlow(
+                                attemptPrompt,
+                                maxTokens = attemptMaxTokens,
+                                modelId = model.id
+                            )
+                        }
+                        tokenFlow.collect { token ->
                             val visible = thinkFilter.feed(token)
                             if (visible.isNotEmpty()) {
                                 val releasable = stopFilter.feed(visible)

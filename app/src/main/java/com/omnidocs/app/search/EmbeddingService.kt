@@ -41,7 +41,8 @@ class EmbeddingService @Inject constructor(
     private val modelDownloadManager: ModelDownloadManager,
     private val modelPreferences: ModelPreferences,
     private val noteBlockAdapter: com.omnidocs.app.ai.NoteBlockAdapter,
-    private val nativeMemoryManager: NativeMemoryManager
+    private val nativeMemoryManager: NativeMemoryManager,
+    private val annIndexManager: com.omnidocs.app.search.ann.AnnIndexManager? = null
 ) {
     /** Cache key: (lowercase query, model name). Value: (vector, timestamp). */
     private data class CacheEntry(val vector: FloatArray, val createdAt: Long)
@@ -91,6 +92,7 @@ class EmbeddingService @Inject constructor(
     ): List<EmbeddingEntity> {
         if (content.isBlank()) {
             embeddingDao.deleteEmbeddingsBySource("note", noteId)
+            annIndexManager?.markDirty()
             return emptyList()
         }
 
@@ -98,6 +100,7 @@ class EmbeddingService @Inject constructor(
         val segments = noteBlockAdapter.chunkText(noteId, title, content)
         if (segments.isEmpty()) {
             embeddingDao.deleteEmbeddingsBySource("note", noteId)
+            annIndexManager?.markDirty()
             return emptyList()
         }
 
@@ -116,7 +119,8 @@ class EmbeddingService @Inject constructor(
                 liveIds.add(expectedId)
                 continue // unchanged passage: keep stored vector
             }
-            val (vector, usedModelName) = embedInternal(segment.content, isQuery = false)
+            val textToEmbed = TableLinearizer.linearizeTablesForEmbedding(segment.content)
+            val (vector, usedModelName) = embedInternal(textToEmbed, isQuery = false)
             if (usedModelName != resolvedModel) {
                 hadModelMismatch = true
                 Log.w(TAG, "embedAndStoreNotePassages: caller assumed $resolvedModel but vector is $usedModelName; tagging truthfully")
@@ -158,6 +162,9 @@ class EmbeddingService @Inject constructor(
         val deadIds = (staleIds + legacyIds).distinct()
         if (deadIds.isNotEmpty()) {
             embeddingDao.deleteEmbeddingsByIds(deadIds)
+        }
+        if (entities.isNotEmpty() || deadIds.isNotEmpty()) {
+            annIndexManager?.markDirty()
         }
         return embeddingDao.getEmbeddingsBySource("note", noteId)
             .filter { it.modelName == resolvedModel && isPassageRow(it.id, noteId) }
@@ -218,6 +225,7 @@ class EmbeddingService @Inject constructor(
         )
 
         embeddingDao.insertEmbedding(entity)
+        annIndexManager?.markDirty()
         return entity
     }
 
@@ -376,6 +384,12 @@ class EmbeddingService @Inject constructor(
         if (vectorCache.size >= VECTOR_CACHE_MAX_ENTRIES) vectorCache.clear()
         vectorCache[id] = VectorCacheEntry(createdAt, vector)
         return vector
+    }
+
+    /** Clears in-memory query and vector deserialization caches (e.g. on full workspace wipe). */
+    fun clearCaches() {
+        queryCache.clear()
+        vectorCache.clear()
     }
 
     /**

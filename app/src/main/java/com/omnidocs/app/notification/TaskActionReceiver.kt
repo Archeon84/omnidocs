@@ -20,6 +20,7 @@ import kotlinx.coroutines.launch
 interface TaskActionEntryPoint {
     fun actionItemDao(): ActionItemDao
     fun securityPreferences(): SecurityPreferences
+    fun ragAnswerCache(): com.omnidocs.app.agent.RagAnswerCache
 }
 
 /**
@@ -58,6 +59,7 @@ class TaskActionReceiver : BroadcastReceiver() {
                         completedAt = now,
                         updatedAt = now
                     )
+                    entryPoint.ragAnswerCache().invalidateAll()
                     OmniDocsWidgetManager.notifyDataChanged(context.applicationContext)
                 } catch (e: Exception) {
                     Log.e("TaskActionReceiver", "Failed to complete task $taskId from notification", e)

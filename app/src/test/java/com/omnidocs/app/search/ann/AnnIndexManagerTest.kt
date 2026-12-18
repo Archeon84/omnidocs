@@ -169,4 +169,61 @@ class AnnIndexManagerTest {
         assertEquals(5, manager.size())
         assertTrue(manager.hasMetadata("note:doc4:0:model"))
     }
+
+    @Test
+    fun annIndexManager_syncCorpus_rebuildsOnChunkEditAndDeletion() {
+        val manager = AnnIndexManager()
+        fun vecFor(x: Float, y: Float) = floatArrayOf(x, y, 0f, 0f)
+
+        val v1 = EmbeddingEntity(
+            id = "note:n1:0:model",
+            sourceType = "note",
+            sourceId = "n1",
+            chunkHash = "h1",
+            modelName = "model",
+            embeddingVector = ByteArray(4),
+            createdAt = 100L,
+            chunkText = "Alpha original",
+            sectionHeader = null,
+            startOffset = 0,
+            endOffset = 14,
+            chunkIndex = 0
+        )
+        val v2 = EmbeddingEntity(
+            id = "note:n2:0:model",
+            sourceType = "note",
+            sourceId = "n2",
+            chunkHash = "h2",
+            modelName = "model",
+            embeddingVector = ByteArray(4),
+            createdAt = 100L,
+            chunkText = "Beta note",
+            sectionHeader = null,
+            startOffset = 0,
+            endOffset = 9,
+            chunkIndex = 0
+        )
+
+        manager.syncCorpus(listOf(v1, v2)) { e ->
+            if (e.sourceId == "n1") vecFor(1f, 0f) else vecFor(0f, 1f)
+        }
+        assertTrue(!manager.needsSync(listOf(v1, v2)))
+
+        // 1. Edit n1 (same row ID, new chunkHash/createdAt and new vector direction)
+        val v1Edited = v1.copy(chunkHash = "h1_v2", createdAt = 200L, chunkText = "Alpha updated")
+        assertTrue(manager.needsSync(listOf(v1Edited, v2)))
+        manager.syncCorpus(listOf(v1Edited, v2)) { e ->
+            if (e.sourceId == "n1") vecFor(0f, 1f) else vecFor(0f, 1f)
+        }
+        val queryAlongX = manager.search(vecFor(1f, 0f), wanted = 5, cosineFloor = 0.5f, modelName = "model")
+        assertTrue("Stale X-axis vector for n1 must be replaced", queryAlongX.none { it.noteId == "n1" })
+
+        // 2. Delete n2 from corpus
+        assertTrue(manager.needsSync(listOf(v1Edited)))
+        manager.syncCorpus(listOf(v1Edited)) { vecFor(0f, 1f) }
+        assertEquals(1, manager.size())
+        val hitsAfterDelete = manager.search(vecFor(0f, 1f), wanted = 5, cosineFloor = 0.5f, modelName = "model")
+        assertEquals(1, hitsAfterDelete.size)
+        assertEquals("n1", hitsAfterDelete.first().noteId)
+    }
 }

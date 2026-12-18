@@ -89,6 +89,13 @@ class QueryRewriter @Inject constructor(
         return null
     }
 
+    /**
+     * Splits compound / comparison questions into up to 3 focused sub-queries so
+     * multi-topic retrieval doesn't penalize notes that cover only one side.
+     */
+    fun decomposeCompoundQuery(query: String): List<String> =
+        Companion.decomposeCompoundQuery(query)
+
     companion object {
         private val ANAPHORIC_REGEX = Regex(
             """(?i)\b(it|its|they|them|their|this|that|these|those|she|her|he|him|his)\b"""
@@ -96,5 +103,39 @@ class QueryRewriter @Inject constructor(
         private val CONVERSATIONAL_PREFIX_REGEX = Regex(
             """(?i)^(?:can you |could you |please |tell me |what did i write about |what are my |what is |who is |where is |how do i |explain |find |search for |show me )+"""
         )
+        private val COMPARE_PREFIX_REGEX = Regex(
+            """(?i)^(?:compare|comparison of|contrast|difference between|differences between|how do|relate)\s+"""
+        )
+        private val COMPOUND_SPLIT_REGEX = Regex(
+            """(?i)\s+(?:vs\.?|versus|compared to|compared with|and also|as well as|and)\s+|\s*;\s*"""
+        )
+
+        /**
+         * Pure helper decomposing multi-part / comparison queries into distinct sub-queries.
+         * Returns emptyList() when the query is already single-topic.
+         */
+        fun decomposeCompoundQuery(query: String): List<String> {
+            val trimmed = query.trim().trimEnd('?', '.', '!')
+            if (trimmed.length < 12) return emptyList()
+
+            val cleaned = COMPARE_PREFIX_REGEX.replace(trimmed, "").trim()
+            val hasExplicitCompare = cleaned.length < trimmed.length ||
+                Regex("""(?i)\b(vs\.?|versus|compared to|compared with|and also|as well as)\b""").containsMatchIn(trimmed)
+            val hasMultiClauseAnd = Regex("""(?i)\band\b""").containsMatchIn(cleaned) &&
+                Tokenizer.tokenize(cleaned).size >= 4
+
+            if (!hasExplicitCompare && !hasMultiClauseAnd) return emptyList()
+
+            val parts = cleaned.split(COMPOUND_SPLIT_REGEX)
+                .map { part ->
+                    part.replace(Regex("""(?i)^(?:between|with|the|about)\s+"""), "")
+                        .replace(Regex("""(?i)\s+(?:relate|differ|work together)$"""), "")
+                        .trim(' ', ',', '?', '.', '!')
+                }
+                .filter { part -> Tokenizer.tokenize(part).isNotEmpty() }
+                .distinctBy { it.lowercase() }
+
+            return if (parts.size >= 2) parts.take(3) else emptyList()
+        }
     }
 }

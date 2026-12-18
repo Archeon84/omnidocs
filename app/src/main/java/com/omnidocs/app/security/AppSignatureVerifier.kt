@@ -35,11 +35,8 @@ object AppSignatureVerifier {
 
             val signatures = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 val signingInfo = packageInfo.signingInfo
-                if (signingInfo?.hasMultipleSigners() == true) {
-                    signingInfo.apkContentsSigners
-                } else {
-                    signingInfo?.signingCertificateHistory
-                }
+                signingInfo?.apkContentsSigners?.takeIf { it.isNotEmpty() }
+                    ?: signingInfo?.signingCertificateHistory
             } else {
                 @Suppress("DEPRECATION")
                 packageInfo.signatures

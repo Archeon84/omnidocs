@@ -300,6 +300,12 @@ class ModelDownloadManager @Inject constructor(
         withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
             var connection: HttpURLConnection? = null
             try {
+                val isDebugBuild = (context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+                if (!isChecksumPolicySatisfied(model.sha256, isDebugBuild)) {
+                    Log.e(TAG, "Refusing to download unpinned model '${model.id}' without SHA-256 in release build")
+                    state.value = DownloadState.Error(model.id, "Model integrity checksum missing")
+                    return@withContext
+                }
                 Log.d(TAG, "Starting download for ${model.name}")
                 state.value = DownloadState.Downloading(model.id, 0f)
                 cancelledModelIds.remove(model.id)
@@ -372,7 +378,7 @@ class ModelDownloadManager @Inject constructor(
                 }
 
                 val startOffset = if (resumed) resumeOffset else 0L
-                val remaining = connection.contentLength.toLong()
+                val remaining = connection.contentLengthLong
                 val fileSize = if (resumed && remaining > 0) startOffset + remaining else remaining
                 Log.d(TAG, "File size: $fileSize bytes (resumed=$resumed)")
 
@@ -549,6 +555,12 @@ class ModelDownloadManager @Inject constructor(
         withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
             var connection: HttpURLConnection? = null
             try {
+                val isDebugBuild = (context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+                if (!isChecksumPolicySatisfied(model.sha256, isDebugBuild)) {
+                    Log.e(TAG, "Refusing to download unpinned STT model '${model.id}' without SHA-256 in release build")
+                    _sttDownloadState.value = DownloadState.Error(model.id, "Model integrity checksum missing")
+                    return@withContext
+                }
                 Log.d(TAG, "Starting STT model download: ${model.name}")
                 _sttDownloadState.value = DownloadState.Downloading(model.id, 0f)
                 cancelledModelIds.remove(model.id)
@@ -582,7 +594,7 @@ class ModelDownloadManager @Inject constructor(
                 }
 
                 val startOffset = if (resumed) resumeOffset else 0L
-                val remaining = connection.contentLength.toLong()
+                val remaining = connection.contentLengthLong
                 val fileSize = if (resumed && remaining > 0) startOffset + remaining else remaining
 
                 // Stream SHA-256 during download for integrity verification.
@@ -641,7 +653,6 @@ class ModelDownloadManager @Inject constructor(
 
                 // Verify checksum: always required in release builds (no unverified TOFU extraction)
                 val actualSha256 = digest.digest().joinToString("") { "%02x".format(it) }
-                val isDebugBuild = (context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
                 if (!isChecksumPolicySatisfied(model.sha256, isDebugBuild)) {
                     Log.e(TAG, "Refusing to extract unpinned STT model '${model.id}' without SHA-256 in release build")
                     tmpFile.delete()
@@ -702,7 +713,7 @@ class ModelDownloadManager @Inject constructor(
     fun getDownloadedSttModels(): List<SttModelInfo> {
         return sttModels.map { model ->
             val dir = File(modelsDir, model.extractedDirName)
-            model.copy(isDownloaded = dir.exists())
+            model.copy(isDownloaded = dir.exists() && getSttChecksumFile(model).exists())
         }
     }
 

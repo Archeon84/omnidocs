@@ -31,7 +31,8 @@ data class EvidenceCandidate(
     val endOffset: Int? = null,
     val score: Float,
     val matchType: String = "hybrid",
-    val isGraphExpanded: Boolean = false
+    val isGraphExpanded: Boolean = false,
+    val noteImageUrl: String? = null
 )
 
 /**
@@ -53,6 +54,8 @@ class RetrievalAgent(
     private val actionItemDao: ActionItemDao?,
     private val entityDao: EntityDao?,
     private val entityMentionDao: EntityMentionDao?,
+    private val structuredWorkspaceQueryService: StructuredWorkspaceQueryService?,
+    private val topicClusterSummaryService: TopicClusterSummaryService?,
     @Suppress("UNUSED_PARAMETER") dummy: Unit?
 ) : Agent {
 
@@ -69,11 +72,35 @@ class RetrievalAgent(
         embeddingService: EmbeddingService,
         actionItemDao: ActionItemDao,
         entityDao: EntityDao,
+        entityMentionDao: EntityMentionDao,
+        structuredWorkspaceQueryService: StructuredWorkspaceQueryService,
+        topicClusterSummaryService: TopicClusterSummaryService
+    ) : this(
+        vectorSearch, noteDao, contentBlockDao, smartSnippetExtractor,
+        vocabularyDictionaryService, noteBlockAdapter, noteLinkDao,
+        embeddingDao, embeddingService, actionItemDao, entityDao, entityMentionDao,
+        structuredWorkspaceQueryService, topicClusterSummaryService, null
+    )
+
+    /** Secondary constructor for tests without structured/cluster services (12 parameters) */
+    constructor(
+        vectorSearch: VectorSearch,
+        noteDao: NoteDao,
+        contentBlockDao: ContentBlockDao,
+        smartSnippetExtractor: SmartSnippetExtractor,
+        vocabularyDictionaryService: VocabularyDictionaryService,
+        noteBlockAdapter: NoteBlockAdapter,
+        noteLinkDao: NoteLinkDao,
+        embeddingDao: EmbeddingDao,
+        embeddingService: EmbeddingService,
+        actionItemDao: ActionItemDao,
+        entityDao: EntityDao,
         entityMentionDao: EntityMentionDao
     ) : this(
         vectorSearch, noteDao, contentBlockDao, smartSnippetExtractor,
         vocabularyDictionaryService, noteBlockAdapter, noteLinkDao,
-        embeddingDao, embeddingService, actionItemDao, entityDao, entityMentionDao, null
+        embeddingDao, embeddingService, actionItemDao, entityDao, entityMentionDao,
+        null, null, null
     )
 
     /** Secondary constructor for tests without metadata DAOs (9 parameters) */
@@ -90,7 +117,7 @@ class RetrievalAgent(
     ) : this(
         vectorSearch, noteDao, contentBlockDao, smartSnippetExtractor,
         vocabularyDictionaryService, noteBlockAdapter, noteLinkDao,
-        embeddingDao, embeddingService, null, null, null, null
+        embeddingDao, embeddingService, null, null, null, null, null, null
     )
 
     /** Secondary constructor for tests without embeddingDao (7 parameters) */
@@ -105,7 +132,7 @@ class RetrievalAgent(
     ) : this(
         vectorSearch, noteDao, contentBlockDao, smartSnippetExtractor,
         vocabularyDictionaryService, noteBlockAdapter, noteLinkDao,
-        null, null, null, null, null, null
+        null, null, null, null, null, null, null, null
     )
 
     override val id: String = "agent_retrieval"
@@ -129,6 +156,13 @@ class RetrievalAgent(
         val preferTaskNotes = input.payload["preferTaskNotes"]?.toBooleanStrictOrNull() ?: false
         val preferEntityNotes = input.payload["preferEntityNotes"]?.toBooleanStrictOrNull() ?: false
         val customScoreFloor = input.payload["customScoreFloor"]?.toFloatOrNull()
+        val isGlobalSummary = input.payload["isGlobalSummary"]?.toBooleanStrictOrNull() ?: false
+        val isAggregateQuery = input.payload["isAggregateQuery"]?.toBooleanStrictOrNull() ?: false
+        val queryType = try {
+            QueryType.valueOf(input.payload["queryType"] ?: "MIXED")
+        } catch (_: Exception) {
+            QueryType.MIXED
+        }
 
         val candidates = retrieveEvidence(
             query = query,
@@ -140,7 +174,10 @@ class RetrievalAgent(
             dateRangeEndMs = dateRangeEndMs,
             preferTaskNotes = preferTaskNotes,
             preferEntityNotes = preferEntityNotes,
-            customScoreFloor = customScoreFloor
+            customScoreFloor = customScoreFloor,
+            isGlobalSummary = isGlobalSummary,
+            isAggregateQuery = isAggregateQuery,
+            queryType = queryType
         )
 
         if (candidates.isEmpty()) {
@@ -174,6 +211,9 @@ class RetrievalAgent(
             obj.put("score", c.score.toDouble())
             obj.put("matchType", c.matchType)
             obj.put("isGraphExpanded", c.isGraphExpanded)
+            if (!c.noteImageUrl.isNullOrBlank()) {
+                obj.put("imageUrl", c.noteImageUrl)
+            }
             jsonArray.put(obj)
 
             when {
@@ -219,10 +259,27 @@ class RetrievalAgent(
         dateRangeEndMs: Long? = null,
         preferTaskNotes: Boolean = false,
         preferEntityNotes: Boolean = false,
-        customScoreFloor: Float? = null
+        customScoreFloor: Float? = null,
+        isGlobalSummary: Boolean = false,
+        isAggregateQuery: Boolean = false,
+        queryType: QueryType = QueryType.MIXED
     ): List<EvidenceCandidate> {
         // Normalize query: clean BM shorthand, standardize acronym casing & learned personal aliases
         val normalizedQuery = vocabularyDictionaryService.normalizeTranscript(query)
+
+        val preResolvedCandidates = mutableListOf<EvidenceCandidate>()
+        // 0A. Safe parameterized structured index for aggregate/count/list queries
+        if (isAggregateQuery && structuredWorkspaceQueryService != null) {
+            preResolvedCandidates.addAll(
+                structuredWorkspaceQueryService.resolveAggregateEvidence(normalizedQuery, queryType)
+            )
+        }
+        // 0B. Global topic-cluster summaries for broad workspace overview questions
+        if (isGlobalSummary && topicClusterSummaryService != null) {
+            preResolvedCandidates.addAll(
+                topicClusterSummaryService.buildGlobalClusterEvidence(normalizedQuery)
+            )
+        }
 
         // Resolve optional metadata-preferred note IDs for TASK / ENTITY queries
         val preferredNoteIds = mutableSetOf<String>()
@@ -249,25 +306,37 @@ class RetrievalAgent(
             preferredNoteIds.isNotEmpty() ||
             customScoreFloor != null
 
-        val searchResults: List<SearchResult> = if (!hasAdvancedOptions) {
-            vectorSearch.hybridSearch(
-                query = normalizedQuery,
-                bm25Weight = bm25Weight,
-                semanticWeight = semanticWeight,
-                limit = topK * 2
-            )
+        suspend fun runSingleSearch(q: String): List<SearchResult> {
+            return if (!hasAdvancedOptions) {
+                vectorSearch.hybridSearch(
+                    query = q,
+                    bm25Weight = bm25Weight,
+                    semanticWeight = semanticWeight,
+                    limit = topK * 2
+                )
+            } else {
+                vectorSearch.hybridSearchWithOptions(
+                    query = q,
+                    bm25Weight = bm25Weight,
+                    semanticWeight = semanticWeight,
+                    limit = topK * 2,
+                    useRrf = useRrf,
+                    minUpdatedAt = dateRangeStartMs,
+                    maxUpdatedAt = dateRangeEndMs,
+                    preferredNoteIds = preferredNoteIds,
+                    customScoreFloor = customScoreFloor
+                )
+            }
+        }
+
+        // Multi-query decomposition for compound/comparison queries (e.g., "Compare X and Y"):
+        // run each sub-query independently and fuse via RRF so partial-match penalty never drops one side.
+        val subQueries = QueryRewriter.decomposeCompoundQuery(normalizedQuery)
+        val searchResults: List<SearchResult> = if (subQueries.size >= 2) {
+            val subLists = subQueries.map { sq -> runSingleSearch(sq) }
+            fuseMultiQueryResults(subLists)
         } else {
-            vectorSearch.hybridSearchWithOptions(
-                query = normalizedQuery,
-                bm25Weight = bm25Weight,
-                semanticWeight = semanticWeight,
-                limit = topK * 2,
-                useRrf = useRrf,
-                minUpdatedAt = dateRangeStartMs,
-                maxUpdatedAt = dateRangeEndMs,
-                preferredNoteIds = preferredNoteIds,
-                customScoreFloor = customScoreFloor
-            )
+            runSingleSearch(normalizedQuery)
         }
 
         // Single gate (VectorSearch already enforces its floor) plus
@@ -285,6 +354,7 @@ class RetrievalAgent(
         }.sortedByDescending { it.rawScore }
 
         val candidates = mutableListOf<EvidenceCandidate>()
+        candidates.addAll(preResolvedCandidates)
 
         val topResults = qualifiedResults.take(topK)
         // Single batch fetch for all candidate notes instead of one query per note
@@ -323,7 +393,8 @@ class RetrievalAgent(
                             startOffset = block.startOffset,
                             endOffset = block.endOffset,
                             score = result.rawScore,
-                            matchType = result.matchType
+                            matchType = result.matchType,
+                            noteImageUrl = note.imageUrl
                         )
                     )
                 }
@@ -370,7 +441,8 @@ class RetrievalAgent(
                                         startOffset = chunk.startOffset,
                                         endOffset = chunk.endOffset,
                                         score = result.rawScore,
-                                        matchType = result.matchType
+                                        matchType = result.matchType,
+                                        noteImageUrl = note.imageUrl
                                     )
                                 )
                                 extractedPassageCount++
@@ -400,7 +472,8 @@ class RetrievalAgent(
                                             startOffset = matchedSegment.startOffset,
                                             endOffset = matchedSegment.endOffset,
                                             score = result.rawScore,
-                                            matchType = result.matchType
+                                            matchType = result.matchType,
+                                            noteImageUrl = note.imageUrl
                                         )
                                     )
                                     extractedPassageCount++
@@ -424,7 +497,8 @@ class RetrievalAgent(
                                 startOffset = snippetStart,
                                 endOffset = snippetStart + snippet.length,
                                 score = result.rawScore,
-                                matchType = result.matchType
+                                matchType = result.matchType,
+                                noteImageUrl = note.imageUrl
                             )
                         )
                     }
@@ -559,11 +633,104 @@ class RetrievalAgent(
             }
         }
 
+        // ── 4B. Entity-Centric Graph Bridge (LightRAG-style dual graph) ─────
+        // Bridge seed notes and query entities to co-mentioning notes via
+        // entities + entity_mentions, even when no explicit note_links exist.
+        if (entityDao != null && entityMentionDao != null && topSeedResults.isNotEmpty()) {
+            try {
+                val seedIds = topSeedResults.map { it.note.id }
+                val seedMentions = entityMentionDao.getMentionsForNoteIdsSync(seedIds)
+                val queryLower = normalizedQuery.lowercase()
+                val allEntities = entityDao.getAllEntitiesSync()
+                val entityById = allEntities.associateBy { it.id }
+
+                val bridgeEntityIds = (seedMentions.map { it.entityId } +
+                    allEntities.filter { it.canonicalName.length >= 2 && queryLower.contains(it.canonicalName.lowercase()) }
+                        .map { it.id })
+                    .distinct()
+                    .take(8)
+
+                if (bridgeEntityIds.isNotEmpty()) {
+                    val coMentionNoteIds = entityMentionDao.getNoteIdsForEntitiesSync(bridgeEntityIds)
+                    val topSeedScore = topSeedResults.first().rawScore
+                    var entityHopsAdded = 0
+                    for (coNoteId in coMentionNoteIds) {
+                        if (entityHopsAdded >= 3) break
+                        if (coNoteId in seedNoteIds || coNoteId in seenGraphNoteIds) continue
+                        val neighbor = noteDao.getNoteById(coNoteId) ?: continue
+                        if (neighbor.plainText.isBlank()) continue
+
+                        if (!hasTopicalQueryOverlap(queryTermSet, neighbor.title, neighbor.plainText)) continue
+
+                        val matchedEntityName = bridgeEntityIds
+                            .mapNotNull { entityById[it]?.canonicalName }
+                            .firstOrNull { neighbor.plainText.contains(it, ignoreCase = true) || neighbor.title.contains(it, ignoreCase = true) }
+                            ?: "shared concept"
+
+                        val snippet = smartSnippetExtractor.extractSnippet(neighbor.plainText, normalizedQuery)
+                            .ifBlank { neighbor.plainText.take(400).trim() }
+                        val entityScore = topSeedScore * 0.65f
+                        if (snippet.isNotBlank() && entityScore >= 0.20f) {
+                            seenGraphNoteIds.add(coNoteId)
+                            entityHopsAdded++
+                            graphExpandedCandidates.add(
+                                EvidenceCandidate(
+                                    noteId = neighbor.id,
+                                    noteTitle = "${neighbor.title} (shared entity: $matchedEntityName)",
+                                    text = snippet,
+                                    blockId = null,
+                                    startOffset = 0,
+                                    endOffset = snippet.length,
+                                    score = entityScore,
+                                    matchType = "graph",
+                                    isGraphExpanded = true,
+                                    noteImageUrl = neighbor.imageUrl
+                                )
+                            )
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                android.util.Log.w("RetrievalAgent", "Entity-bridge graph expansion failed", e)
+            }
+        }
+
         candidates.addAll(graphExpandedCandidates)
 
         return candidates.sortedByDescending { it.score }
             .distinctBy { "${it.noteId}:${it.text.hashCode()}" }
             .take(topK)
+    }
+
+    /**
+     * Reciprocal Rank Fusion (k=60) across decomposed sub-query result lists,
+     * preserving the highest-scoring passage metadata per note.
+     */
+    internal fun fuseMultiQueryResults(subLists: List<List<SearchResult>>): List<SearchResult> {
+        if (subLists.isEmpty()) return emptyList()
+        val rrfScores = LinkedHashMap<String, Float>()
+        val bestResultByNote = LinkedHashMap<String, SearchResult>()
+
+        for (list in subLists) {
+            for ((rankIdx, res) in list.withIndex()) {
+                val id = res.note.id
+                rrfScores[id] = (rrfScores[id] ?: 0f) + (1.0f / (VectorSearch.RRF_K + rankIdx + 1))
+                val existing = bestResultByNote[id]
+                if (existing == null || res.rawScore > existing.rawScore) {
+                    bestResultByNote[id] = res
+                }
+            }
+        }
+
+        val maxPossible = subLists.size.toFloat() / (VectorSearch.RRF_K + 1)
+        return rrfScores.entries
+            .sortedByDescending { it.value }
+            .mapNotNull { (noteId, rrf) ->
+                val base = bestResultByNote[noteId] ?: return@mapNotNull null
+                val normalizedRrf = if (maxPossible > 0f) (rrf / maxPossible).coerceIn(0f, 1f) else base.rawScore
+                val combined = maxOf(base.rawScore, normalizedRrf)
+                base.copy(score = combined, rawScore = combined)
+            }
     }
 
     companion object {

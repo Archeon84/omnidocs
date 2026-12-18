@@ -299,7 +299,7 @@
                 e.preventDefault();
                 e.stopPropagation();
                 const attachmentId = deleteBtn.getAttribute('data-attachment-id');
-                const target = attachmentId ? document.getElementById(attachmentId) : deleteBtn.closest('.attachment');
+                const target = (attachmentId && document.getElementById(attachmentId)) || deleteBtn.closest('.attachment');
                 if (target) {
                     target.remove();
                     notifyContentChanged();

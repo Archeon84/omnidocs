@@ -1,5 +1,6 @@
 package com.omnidocs.app.docimport
 
+import com.omnidocs.app.ocr.OcrEngineFactory
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -8,17 +9,31 @@ import javax.inject.Singleton
  * Injected via Hilt — converters are lazily instantiated.
  */
 @Singleton
-class DocumentConverterFactory @Inject constructor() {
+class DocumentConverterFactory(
+    private val ocrEngineFactory: OcrEngineFactory?,
+    @Suppress("UNUSED_PARAMETER") dummy: Unit?
+) {
+
+    @Inject
+    constructor(ocrEngineFactory: OcrEngineFactory) : this(ocrEngineFactory, null)
+
+    /** Secondary no-arg constructor for unit tests. */
+    constructor() : this(null, null)
 
     private val converters: List<DocumentConverter> by lazy {
+        val ocrEngine = try {
+            ocrEngineFactory?.getEngine()
+        } catch (_: Throwable) {
+            null
+        }
         listOf(
             PlainTextViewConverter(),
             HtmlDocumentConverter(),
             DocxDocumentConverter(),
             DocDocumentConverter(),
-            PdfDocumentConverter(),
+            PdfDocumentConverter(ocrEngine),
             XlsxDocumentConverter(),
-            PptxDocumentConverter(),
+            PptxDocumentConverter(ocrEngine),
             MarkdownDocumentConverter()
         )
     }

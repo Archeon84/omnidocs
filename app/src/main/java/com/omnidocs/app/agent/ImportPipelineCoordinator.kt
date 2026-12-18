@@ -1,13 +1,19 @@
 package com.omnidocs.app.agent
 
+import android.content.Context
+import android.net.Uri
+import androidx.core.content.FileProvider
 import com.omnidocs.app.data.local.NoteDao
 import com.omnidocs.app.data.local.entity.NoteEntity
+import com.omnidocs.app.docimport.ImportStreamLimits
+import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -33,15 +39,45 @@ data class ImportPipelineResult(
  * Orchestrates: Capture -> Extraction -> Normalization -> Organization -> Indexing.
  */
 @Singleton
-class ImportPipelineCoordinator @Inject constructor(
+class ImportPipelineCoordinator(
     private val agentCoordinator: AgentCoordinator,
     private val captureAgent: CaptureAgent,
     private val extractionAgent: ExtractionAgent,
     private val normalizationAgent: NormalizationAgent,
     private val organizationAgent: OrganizationAgent,
     private val indexingAgent: IndexingAgent,
-    private val noteDao: NoteDao
+    private val noteDao: NoteDao,
+    private val appContext: Context?,
+    @Suppress("UNUSED_PARAMETER") dummy: Unit?
 ) {
+    @Inject
+    constructor(
+        agentCoordinator: AgentCoordinator,
+        captureAgent: CaptureAgent,
+        extractionAgent: ExtractionAgent,
+        normalizationAgent: NormalizationAgent,
+        organizationAgent: OrganizationAgent,
+        indexingAgent: IndexingAgent,
+        noteDao: NoteDao,
+        @ApplicationContext appContext: Context
+    ) : this(
+        agentCoordinator, captureAgent, extractionAgent, normalizationAgent,
+        organizationAgent, indexingAgent, noteDao, appContext, null
+    )
+
+    /** Secondary constructor preserving compatibility with existing unit tests. */
+    constructor(
+        agentCoordinator: AgentCoordinator,
+        captureAgent: CaptureAgent,
+        extractionAgent: ExtractionAgent,
+        normalizationAgent: NormalizationAgent,
+        organizationAgent: OrganizationAgent,
+        indexingAgent: IndexingAgent,
+        noteDao: NoteDao
+    ) : this(
+        agentCoordinator, captureAgent, extractionAgent, normalizationAgent,
+        organizationAgent, indexingAgent, noteDao, null, null
+    )
     private val _activeJobId = MutableStateFlow<String?>(null)
     /** Job ID of the currently running import, null when idle. Drives cancel UI. */
     val activeJobId: StateFlow<String?> = _activeJobId.asStateFlow()
@@ -148,6 +184,11 @@ class ImportPipelineCoordinator @Inject constructor(
             agentCoordinator.updateProgress(jobId, 85)
             val noteId = UUID.randomUUID().toString()
             val now = System.currentTimeMillis()
+            val persistedImageUrl = if (mimeType.startsWith("image/")) {
+                persistImportedImageToAppStorage(uri, noteId, fileName)
+            } else {
+                null
+            }
             val noteEntity = NoteEntity(
                 id = noteId,
                 title = suggestedTitle,
@@ -158,7 +199,7 @@ class ImportPipelineCoordinator @Inject constructor(
                 tags = tagsJson,
                 createdAt = now,
                 updatedAt = now,
-                imageUrl = if (mimeType.startsWith("image/")) uri else null
+                imageUrl = persistedImageUrl
             )
             noteDao.insertNote(noteEntity)
             createdNoteId = noteId
@@ -207,6 +248,31 @@ class ImportPipelineCoordinator @Inject constructor(
             if (_activeJobId.value == jobId) {
                 _activeJobId.value = null
             }
+        }
+    }
+
+    private fun persistImportedImageToAppStorage(uriString: String, noteId: String, fileName: String): String? {
+        val ctx = appContext ?: return null
+        return try {
+            val rawExt = fileName.substringAfterLast('.', "").lowercase()
+            val safeExt = if (rawExt in setOf("jpg", "jpeg", "png", "webp")) rawExt else "jpg"
+            val dir = File(ctx.filesDir, "attachments").apply { mkdirs() }
+            val destFile = File(dir, "import_${noteId}.$safeExt")
+            val parsed = Uri.parse(uriString)
+            val copied = ctx.contentResolver.openInputStream(parsed)?.use { input ->
+                ImportStreamLimits.openBoundedStream(input, ImportStreamLimits.MAX_BINARY_IMPORT_BYTES, fileName)
+                    .use { bounded ->
+                        destFile.outputStream().use { out -> bounded.copyTo(out) }
+                    }
+                true
+            } ?: false
+            if (!copied || !destFile.exists() || destFile.length() == 0L) {
+                destFile.delete()
+                return null
+            }
+            FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", destFile).toString()
+        } catch (_: Exception) {
+            null
         }
     }
 

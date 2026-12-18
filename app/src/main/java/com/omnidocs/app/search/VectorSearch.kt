@@ -434,8 +434,9 @@ open class VectorSearch(
         if (allEmbeddings.isNotEmpty()) {
             val queryEmbedding = embeddingService.generateEmbedding(cleanQuery)
             if (annIndexManager != null) {
-                // Accelerate via ANN index (USearch HNSW on disk / memory)
-                if (annIndexManager.size() == 0 || allEmbeddings.any { !annIndexManager.hasMetadata(it.id) }) {
+                // Accelerate via ANN index (USearch HNSW on disk / memory);
+                // needsSync catches additions, updated chunks, and deletions.
+                if (annIndexManager.needsSync(allEmbeddings)) {
                     annIndexManager.syncCorpus(allEmbeddings) { entity ->
                         embeddingService.cachedVector(entity.id, entity.createdAt, entity.embeddingVector)
                     }

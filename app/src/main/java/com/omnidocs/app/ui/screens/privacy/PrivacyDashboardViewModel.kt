@@ -44,7 +44,9 @@ class PrivacyDashboardViewModel @Inject constructor(
     private val biometricAuthManager: BiometricAuthManager? = null,
     private val annIndexManager: AnnIndexManager? = null,
     private val driveService: DriveService? = null,
-    @ApplicationContext private val appContext: Context? = null
+    @ApplicationContext private val appContext: Context? = null,
+    private val ragAnswerCache: com.omnidocs.app.agent.RagAnswerCache? = null,
+    private val embeddingService: com.omnidocs.app.search.EmbeddingService? = null
 ) : ViewModel() {
 
     fun canAuthenticate(): Boolean = biometricAuthManager?.canAuthenticate() == true
@@ -108,6 +110,8 @@ class PrivacyDashboardViewModel @Inject constructor(
             try {
                 notesDatabase.clearAllTables()
                 annIndexManager?.clear()
+                ragAnswerCache?.invalidateAll()
+                embeddingService?.clearCaches()
                 val files = recordingStorage.listRecordings()
                 files.forEach { recordingStorage.deleteRecording(it.name) }
                 appContext?.let { ctx ->

@@ -234,4 +234,44 @@ class AgentSecurityTest {
             )
         )
     }
+
+    @Test
+    fun testUpdateNoteAndDeleteTools_sanitizeHtmlAndHonorApproval() = runBlocking {
+        val note = com.omnidocs.app.domain.model.Note(
+            id = "n_edit",
+            title = "Initial",
+            content = "<p>Original</p>",
+            plainText = "Original",
+            isPinned = false,
+            language = "en",
+            createdAt = 1000L,
+            updatedAt = 1000L
+        )
+        `when`(notesRepository.getNoteById("n_edit")).thenReturn(note)
+
+        val approvedContext = AgentContext(jobId = "job_approved", hasUserApproval = true)
+        val updateResult = registry.executeTool(
+            name = "update_note",
+            inputJson = """{"noteId":"n_edit","title":"Updated","content":"<p>Safe</p><script>alert(1)</script>"}""",
+            context = approvedContext
+        )
+        assertTrue(updateResult is ToolExecutionResult.Success)
+        verify(notesRepository).updateNote(
+            org.mockito.ArgumentMatchers.argThat { updated: com.omnidocs.app.domain.model.Note? ->
+                updated != null &&
+                    updated.id == "n_edit" &&
+                    updated.content.contains("<p>Safe</p>") &&
+                    !updated.content.contains("<script>") &&
+                    updated.plainText == "Safe"
+            } ?: note
+        )
+
+        val deleteResult = registry.executeTool(
+            name = "request_delete_confirmation",
+            inputJson = """{"noteId":"n_edit","reason":"User confirmed"}""",
+            context = approvedContext
+        )
+        assertTrue(deleteResult is ToolExecutionResult.Success)
+        verify(notesRepository).deleteNote(note)
+    }
 }

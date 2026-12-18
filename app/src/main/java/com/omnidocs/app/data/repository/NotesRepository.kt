@@ -47,7 +47,9 @@ class NotesRepository @Inject constructor(
     private val flashcardDao: FlashcardDao,
     private val actionItemDao: ActionItemDao? = null,
     private val claimDao: ClaimDao? = null,
-    private val noteLinkDao: NoteLinkDao? = null
+    private val noteLinkDao: NoteLinkDao? = null,
+    private val annIndexManager: com.omnidocs.app.search.ann.AnnIndexManager? = null,
+    private val ragAnswerCache: com.omnidocs.app.agent.RagAnswerCache? = null
 ) {
     fun getAllNotes(): Flow<List<Note>> {
         return noteDao.getAllNotes().map { entities ->
@@ -130,6 +132,7 @@ class NotesRepository @Inject constructor(
             imageUrl = null
         )
         noteDao.insertNote(note)
+        ragAnswerCache?.invalidateAll()
         reindexOnSave(note)
         OmniDocsWidgetManager.notifyDataChanged(context)
         return note.toDomain()
@@ -137,12 +140,14 @@ class NotesRepository @Inject constructor(
 
     suspend fun updateNote(note: Note) {
         noteDao.updateNote(note.toEntity())
+        ragAnswerCache?.invalidateAll()
         reindexOnSave(note.toEntity())
         OmniDocsWidgetManager.notifyDataChanged(context)
     }
 
     suspend fun updateNoteMetadataOnly(note: Note) {
         noteDao.updateNote(note.toEntity())
+        ragAnswerCache?.invalidateAll()
         OmniDocsWidgetManager.notifyDataChanged(context)
     }
 
@@ -217,9 +222,11 @@ class NotesRepository @Inject constructor(
             for (chunk in allSourceIds.chunked(500)) {
                 embeddingDao.deleteEmbeddingsBySourceIds(chunk)
             }
+            annIndexManager?.markDirty()
         } catch (e: Exception) {
             Log.e("NotesRepository", "Failed to clean up embeddings for deleted notes", e)
         }
+        ragAnswerCache?.invalidateAll()
         OmniDocsWidgetManager.notifyDataChanged(context)
     }
 
@@ -246,6 +253,8 @@ class NotesRepository @Inject constructor(
                 sourceDocumentDao.deleteSourceDocument(docId)
             }
         }
+        annIndexManager?.markDirty()
+        ragAnswerCache?.invalidateAll()
         return true
     }
 
@@ -259,6 +268,7 @@ class NotesRepository @Inject constructor(
         // Flip only the pinned flag. Passing the full note here would write back
         // the caller's (possibly stale) content snapshot, discarding unsaved edits.
         noteDao.togglePinById(note.id)
+        ragAnswerCache?.invalidateAll()
     }
 
     suspend fun getAllNotesSync(): List<Note> {

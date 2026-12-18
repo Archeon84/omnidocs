@@ -71,7 +71,8 @@ private val KNOWLEDGE_TABLES = listOf(
     "action_items", "entities", "entity_mentions", "note_links",
     "embeddings", "ai_runs", "note_versions", "audit_events", "saved_searches",
     "source_documents", "content_blocks", "agent_jobs", "agent_events", "ai_artifacts",
-    "flashcards", "chat_sessions", "chat_messages"
+    "flashcards", "chat_sessions", "chat_messages",
+    "rag_feedback", "rag_adaptive_params", "rag_learned_aliases"
 )
 
 /**
@@ -701,30 +702,7 @@ class LocalBackupService @Inject constructor(
          * Sanitizes a restored `notes.attachments` JSON array, stripping any attachment
          * entries carrying unsafe `file://`, `http(s)://`, or path-traversing URIs.
          */
-        internal fun sanitizeRestoredAttachmentsJson(rawJson: String): String {
-            if (rawJson.isBlank() || rawJson.trim() == "[]") return "[]"
-            return try {
-                val arr = JSONArray(rawJson)
-                val clean = JSONArray()
-                for (i in 0 until arr.length()) {
-                    when (val item = arr.opt(i)) {
-                        is JSONObject -> {
-                            val uri = item.optString("uri", "").ifBlank { item.optString("path", "") }
-                            if (uri.isBlank() || IncomingUriValidator.sanitizeImportedImageUrl(uri) != null) {
-                                clean.put(item)
-                            }
-                        }
-                        is String -> {
-                            if (IncomingUriValidator.sanitizeImportedImageUrl(item) != null) {
-                                clean.put(item)
-                            }
-                        }
-                    }
-                }
-                clean.toString()
-            } catch (_: Exception) {
-                "[]"
-            }
-        }
+        internal fun sanitizeRestoredAttachmentsJson(rawJson: String): String =
+            IncomingUriValidator.sanitizeAttachmentsJson(rawJson)
     }
 }

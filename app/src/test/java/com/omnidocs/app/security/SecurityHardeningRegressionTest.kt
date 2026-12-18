@@ -175,4 +175,28 @@ class SecurityHardeningRegressionTest {
             decision is PolicyDecision.RequiresUserConsent
         )
     }
+
+    @Test
+    fun `NoteCloudCodec sanitizes unsafe attachment URIs during cloud sync decode`() {
+        val rawCloudJson = """[{
+            "id": "note-1",
+            "title": "Cloud Note",
+            "content": "<p>Body</p>",
+            "plainText": "Body",
+            "isPinned": false,
+            "language": "en",
+            "createdAt": 1000,
+            "updatedAt": 2000,
+            "imageUrl": "file:///data/data/com.omnidocs.app/databases/notes_database",
+            "attachments": "[{\"id\":\"a1\",\"uri\":\"content://com.omnidocs.app.fileprovider/attachments/safe.png\"},{\"id\":\"a2\",\"uri\":\"https://evil.test/steal.png\"},{\"id\":\"a3\",\"uri\":\"file:///etc/passwd\"}]"
+        }]"""
+
+        val decoded = com.omnidocs.app.data.remote.NoteCloudCodec.decode(rawCloudJson)
+        assertEquals(1, decoded.size)
+        val note = decoded.first()
+        assertNull(note.imageUrl)
+        assertTrue(note.attachments.contains("safe.png"))
+        assertFalse(note.attachments.contains("evil.test"))
+        assertFalse(note.attachments.contains("/etc/passwd"))
+    }
 }

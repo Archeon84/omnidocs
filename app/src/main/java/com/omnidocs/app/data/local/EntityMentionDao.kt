@@ -26,4 +26,7 @@ interface EntityMentionDao {
 
     @Query("SELECT DISTINCT noteId FROM entity_mentions WHERE entityId IN (:entityIds)")
     suspend fun getNoteIdsForEntitiesSync(entityIds: List<String>): List<String>
+
+    @Query("SELECT * FROM entity_mentions WHERE noteId IN (:noteIds)")
+    suspend fun getMentionsForNoteIdsSync(noteIds: List<String>): List<EntityMentionEntity>
 }

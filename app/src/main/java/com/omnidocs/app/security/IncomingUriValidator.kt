@@ -232,4 +232,35 @@ object IncomingUriValidator {
         if (trimmedRoot.isEmpty()) return false
         return candidate == trimmedRoot || candidate.startsWith("$trimmedRoot$separator")
     }
+
+    /**
+     * Sanitizes a `notes.attachments` JSON array restored from backup or cloud sync,
+     * stripping any attachment entries carrying unsafe `file://`, `http(s)://`, or
+     * path-traversing URIs.
+     */
+    fun sanitizeAttachmentsJson(rawJson: String): String {
+        if (rawJson.isBlank() || rawJson.trim() == "[]") return "[]"
+        return try {
+            val arr = org.json.JSONArray(rawJson)
+            val clean = org.json.JSONArray()
+            for (i in 0 until arr.length()) {
+                when (val item = arr.opt(i)) {
+                    is org.json.JSONObject -> {
+                        val uri = item.optString("uri", "").ifBlank { item.optString("path", "") }
+                        if (uri.isBlank() || sanitizeImportedImageUrl(uri) != null) {
+                            clean.put(item)
+                        }
+                    }
+                    is String -> {
+                        if (sanitizeImportedImageUrl(item) != null) {
+                            clean.put(item)
+                        }
+                    }
+                }
+            }
+            clean.toString()
+        } catch (_: Exception) {
+            "[]"
+        }
+    }
 }

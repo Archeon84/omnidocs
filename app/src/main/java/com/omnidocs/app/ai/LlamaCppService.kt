@@ -58,6 +58,8 @@ class LlamaCppService @Inject constructor(
 
     fun isReady(): Boolean = liteRtLmService.isReady()
 
+    fun isModelLoaded(modelId: String): Boolean = liteRtLmService.isModelLoaded(modelId)
+
     suspend fun loadModel(modelId: String? = null): Boolean =
         liteRtLmService.loadModel(modelId)
 
@@ -77,6 +79,16 @@ class LlamaCppService @Inject constructor(
         topP: Float?
     ): String? = liteRtLmService.generate(prompt, maxTokens, applyThermalBudget, modelId, temperature, topP)
 
+    suspend fun isVisionSupportedForActiveModel(): Boolean = liteRtLmService.isVisionSupportedForActiveModel()
+
+    suspend fun generateWithImage(
+        prompt: String,
+        imageBytes: ByteArray,
+        maxTokens: Int = 256,
+        applyThermalBudget: Boolean = true,
+        modelId: String? = null
+    ): String? = liteRtLmService.generateWithImage(prompt, imageBytes, maxTokens, applyThermalBudget, modelId)
+
     fun generateFlow(
         prompt: String,
         maxTokens: Int = 2048,
@@ -84,6 +96,15 @@ class LlamaCppService @Inject constructor(
         temperature: Float? = null,
         topP: Float? = null
     ): Flow<String> = liteRtLmService.generateFlow(prompt, maxTokens, modelId, temperature, topP)
+
+    fun generateFlowWithImage(
+        prompt: String,
+        imageBytes: ByteArray,
+        maxTokens: Int = 2048,
+        modelId: String? = null,
+        temperature: Float? = null,
+        topP: Float? = null
+    ): Flow<String> = liteRtLmService.generateFlowWithImage(prompt, imageBytes, maxTokens, modelId, temperature, topP)
 
     fun stopGeneration() {
         liteRtLmService.stopGeneration()

@@ -133,11 +133,11 @@ class SettingsViewModel @Inject constructor(
             _isSyncing.value = true
             _syncMessage.value = null
             try {
-                if (!passphrase.isNullOrBlank()) {
+                val success = driveService.syncFromCloud(passphrase)
+                if (success && !passphrase.isNullOrBlank()) {
                     driveService.setCloudPassphrase(passphrase)
                     _hasCloudPassphrase.value = driveService.hasCloudPassphrase()
                 }
-                val success = driveService.syncFromCloud(passphrase)
                 val msg = if (success) "Notes restored from Google Drive" else "Restore failed"
                 _syncMessage.value = msg
                 _snackbarEvent.tryEmit(msg)
@@ -170,7 +170,14 @@ class SettingsViewModel @Inject constructor(
     }
 
     fun deleteModel(model: ModelInfo) {
+        val shouldUnload = llamaCppService.isModelLoaded(model.id) ||
+            (llamaCppService.isReady() && model.id == selectedModelId.value)
         modelDownloadManager.deleteModel(model)
+        if (shouldUnload) {
+            viewModelScope.launch {
+                llamaCppService.unloadModel()
+            }
+        }
         // If the deleted model was the selected one, reset to default
         if (model.id == selectedModelId.value) {
             viewModelScope.launch {

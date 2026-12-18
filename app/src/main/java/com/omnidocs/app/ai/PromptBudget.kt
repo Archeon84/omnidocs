@@ -147,6 +147,12 @@ object PromptBudget {
      * attention dropout on the top evidence. Source text is wrapped in <source>
      * tags so retrieved note content is structurally separated from the question.
      */
+    private fun sanitizeXmlTagBreakout(text: String, tagName: String): String {
+        return text
+            .replace("</$tagName>", "[/$tagName]", ignoreCase = true)
+            .replace("<$tagName>", "[$tagName]", ignoreCase = true)
+    }
+
     fun buildGroundedUserPrompt(
         query: String,
         sources: List<EvidenceSource>,
@@ -154,15 +160,17 @@ object PromptBudget {
         conversationHistory: List<Pair<String, String>> = emptyList(),
         config: BudgetConfig = BudgetConfig.STANDARD
     ): BudgetedPrompt {
+        val safeQuery = PromptBuilder.sanitizeUntrustedContent(query)
         val historyStr = if (conversationHistory.isNotEmpty()) {
             val recent = conversationHistory.takeLast(2)
             val formatted = recent.joinToString("\n") { (role, text) ->
-                "${if (role == "user") "User" else "Assistant"}: ${truncateAtSentenceBoundary(text, config.maxHistoryChars)}"
+                val clean = PromptBuilder.sanitizeUntrustedContent(text)
+                "${if (role == "user") "User" else "Assistant"}: ${truncateAtSentenceBoundary(clean, config.maxHistoryChars)}"
             }
             "Prior conversation:\n$formatted\n\n"
         } else ""
 
-        val tail = "\n\nQuestion: $query"
+        val tail = "\n\nQuestion: $safeQuery"
         val overhead = estimateTokens(systemPrompt.length) +
             estimateTokens(historyStr.length) +
             estimateTokens("Sources:\n".length) +
@@ -223,9 +231,10 @@ object PromptBudget {
         }
         kept.append("Sources:\n")
         for (source in reorderedSources) {
-            val label = "[Source ${source.sourceIndex}: ${source.title}]\n<source>\n"
+            val label = "[Source ${source.sourceIndex}: ${PromptBuilder.sanitizeUntrustedContent(source.title)}]\n<source>\n"
             val suffix = "\n</source>"
-            kept.append(label).append(source.text).append(suffix).append("\n\n")
+            val safeBody = sanitizeXmlTagBreakout(PromptBuilder.sanitizeUntrustedContent(source.text), "source")
+            kept.append(label).append(safeBody).append(suffix).append("\n\n")
         }
         kept.append(tail)
 
@@ -271,6 +280,7 @@ object PromptBudget {
         } else {
             noteContent
         }
-        return "Note content:\n<note>\n$note\n</note>$tail"
+        val safeNote = sanitizeXmlTagBreakout(PromptBuilder.sanitizeUntrustedContent(note), "note")
+        return "Note content:\n<note>\n$safeNote\n</note>\n\nQuestion: ${PromptBuilder.sanitizeUntrustedContent(question)}"
     }
 }

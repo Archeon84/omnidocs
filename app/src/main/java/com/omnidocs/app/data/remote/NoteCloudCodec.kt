@@ -96,7 +96,7 @@ object NoteCloudCodec {
                         imageUrl = IncomingUriValidator.sanitizeImportedImageUrl(
                             o.optString(KEY_IMAGE_URL, "").ifBlank { null }
                         ),
-                        attachments = o.optString(KEY_ATTACHMENTS, "[]"),
+                        attachments = IncomingUriValidator.sanitizeAttachmentsJson(o.optString(KEY_ATTACHMENTS, "[]")),
                         isDeleted = o.optBoolean(KEY_IS_DELETED, false),
                         deletedAt = o.optLong(KEY_DELETED_AT, 0L).takeIf { it > 0L },
                         tags = o.optString(KEY_TAGS, "[]"),

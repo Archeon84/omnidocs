@@ -90,4 +90,10 @@ interface NoteDao {
 
     @Query("SELECT MAX(updatedAt) FROM notes WHERE isDeleted = 0")
     suspend fun getMaxUpdatedAtSync(): Long?
+
+    @Query("SELECT MAX(deletedAt) FROM notes WHERE isDeleted = 1")
+    suspend fun getMaxDeletedAtSync(): Long?
+
+    @Query("SELECT COUNT(*) FROM notes WHERE isDeleted = 0")
+    suspend fun countActiveNotesSync(): Int
 }

@@ -21,6 +21,22 @@ object PromptBuilder {
      * the previous /no_think suffix was only a soft hint that small models
      * ignored on device (200s of hidden "Thinking Process:" output).
      */
+    /**
+     * Neutralizes chat-template delimiter tokens inside untrusted note bodies,
+     * attachments, or user queries so untrusted text cannot hijack turn boundaries
+     * or inject synthetic system/assistant roles.
+     */
+    fun sanitizeUntrustedContent(text: String): String {
+        if (text.isEmpty()) return text
+        var cleaned = text
+        for ((token, replacement) in TEMPLATE_TOKEN_REPLACEMENTS) {
+            if (cleaned.contains(token, ignoreCase = true)) {
+                cleaned = cleaned.replace(token, replacement, ignoreCase = true)
+            }
+        }
+        return cleaned
+    }
+
     fun buildPrompt(
         format: PromptFormat,
         systemPrompt: String,
@@ -28,11 +44,12 @@ object PromptBuilder {
         model: ModelInfo? = null
     ): String {
         val forceNoThink = model?.isThinkingModel == true
+        val safeUserPrompt = sanitizeUntrustedContent(userPrompt)
         return when (format) {
-            PromptFormat.CHATML -> buildChatML(systemPrompt, userPrompt, forceNoThink)
-            PromptFormat.LLAMA3 -> buildLlama3(systemPrompt, userPrompt)
-            PromptFormat.PHI4 -> buildPhi4(systemPrompt, userPrompt)
-            PromptFormat.GEMMA -> buildGemma(systemPrompt, userPrompt)
+            PromptFormat.CHATML -> buildChatML(systemPrompt, safeUserPrompt, forceNoThink)
+            PromptFormat.LLAMA3 -> buildLlama3(systemPrompt, safeUserPrompt)
+            PromptFormat.PHI4 -> buildPhi4(systemPrompt, safeUserPrompt)
+            PromptFormat.GEMMA -> buildGemma(systemPrompt, safeUserPrompt)
         }
     }
 
@@ -56,7 +73,8 @@ object PromptBuilder {
                 if (systemPrompt.isNotBlank()) {
                     sb.append(imS).append("system").append(NL).append(systemPrompt).append(imE).append(NL)
                 }
-                for ((role, text) in messages) {
+                for ((role, rawText) in messages) {
+                    val text = sanitizeUntrustedContent(rawText)
                     val r = if (role.equals("user", ignoreCase = true)) "user" else "assistant"
                     sb.append(imS).append(r).append(NL).append(text).append(imE).append(NL)
                 }
@@ -71,7 +89,8 @@ object PromptBuilder {
                     sb.append("<|start_header_id|>system<|end_header_id|>").append(NL2)
                         .append(systemPrompt).append("<|eot_id|>")
                 }
-                for ((role, text) in messages) {
+                for ((role, rawText) in messages) {
+                    val text = sanitizeUntrustedContent(rawText)
                     val r = if (role.equals("user", ignoreCase = true)) "user" else "assistant"
                     sb.append("<|start_header_id|>").append(r).append("<|end_header_id|>").append(NL2)
                         .append(text).append("<|eot_id|>")
@@ -84,7 +103,8 @@ object PromptBuilder {
                 if (systemPrompt.isNotBlank()) {
                     sb.append("<|system|>").append(NL).append(systemPrompt).append("<|end|>").append(NL)
                 }
-                for ((role, text) in messages) {
+                for ((role, rawText) in messages) {
+                    val text = sanitizeUntrustedContent(rawText)
                     val r = if (role.equals("user", ignoreCase = true)) "user" else "assistant"
                     sb.append("<|").append(r).append("|>").append(NL).append(text).append("<|end|>").append(NL)
                 }
@@ -94,7 +114,8 @@ object PromptBuilder {
             PromptFormat.GEMMA -> {
                 val sb = StringBuilder()
                 var firstUser = true
-                for ((role, text) in messages) {
+                for ((role, rawText) in messages) {
+                    val text = sanitizeUntrustedContent(rawText)
                     if (role.equals("user", ignoreCase = true)) {
                         val content = if (firstUser && systemPrompt.isNotBlank()) {
                             firstUser = false
@@ -116,11 +137,12 @@ object PromptBuilder {
     internal fun buildChatML(systemPrompt: String, userPrompt: String, forceNoThink: Boolean = false): String {
         val imS = "<|im_start|>"
         val imE = "<|im_end|>"
+        val safeUserPrompt = sanitizeUntrustedContent(userPrompt)
         // Prefilled empty think block: the model physically cannot open a
         // think span, so generation starts at the answer itself.
         val thinkBlock = if (forceNoThink) "<think></think>\n\n" else ""
         return imS + "system" + NL + systemPrompt + imE + NL +
-               imS + "user" + NL + userPrompt + imE + NL +
+               imS + "user" + NL + safeUserPrompt + imE + NL +
                imS + "assistant" + NL + thinkBlock
     }
 
@@ -153,4 +175,18 @@ object PromptBuilder {
 
     private val NL = "\n"
     private val NL2 = "\n\n"
+    private val TEMPLATE_TOKEN_REPLACEMENTS = listOf(
+        "<|im_start|>" to "[im_start]",
+        "<|im_end|>" to "[im_end]",
+        "<start_of_turn>" to "[start_of_turn]",
+        "<end_of_turn>" to "[end_of_turn]",
+        "<|start_header_id|>" to "[start_header_id]",
+        "<|end_header_id|>" to "[end_header_id]",
+        "<|eot_id|>" to "[eot_id]",
+        "<|begin_of_text|>" to "[begin_of_text]",
+        "<|system|>" to "[system]",
+        "<|user|>" to "[user]",
+        "<|assistant|>" to "[assistant]",
+        "<|end|>" to "[end]"
+    )
 }
